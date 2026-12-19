@@ -11,8 +11,14 @@
 		<dict>
 			<key>CFBundleURLName</key>
 			<string>wildcat-weather</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>wildcat-weather</string>
+			</array>
 		</dict>
 	</array>
+	<key>UIUserInterfaceStyle</key>
+	<string>Dark</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>

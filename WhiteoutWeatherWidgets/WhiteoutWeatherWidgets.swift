@@ -1,487 +1,224 @@
-// WhiteoutWeatherWidgets.swift
-// Whiteout Weather — Widget Extension
+/* WhiteoutWeatherWidgets.swift
+ * Whiteout Weather, widget extension
+ *
+ * The board in miniature. Reads the same saved forecasts as the app, and fetches its own
+ * when they get old.
+ */
 
 import WidgetKit
 import SwiftUI
 import CoreLocation
-import UIKit
-
-// MARK: - Timeline Provider
-
-// Stale threshold: cache older than 20 minutes triggers a live fetch.
-// Keeps the widget from hammering the network on every WidgetKit ping
-// while still staying reasonably fresh when iOS wakes it up.
-private let cacheStaleInterval: TimeInterval = 20 * 60
-
-struct Provider: AppIntentTimelineProvider {
-    func placeholder(in context: Context) -> WeatherEntry {
-        WeatherEntry(date: Date(), data: .placeholder)
-    }
-
-    // snapshot() runs when the user is browsing the widget gallery or adding
-    // the widget. Return cached data instantly if it's fresh; otherwise fetch
-    // so the preview reflects real conditions rather than stale data.
-    func snapshot(for configuration: ConfigurationAppIntent, in context: Context) async -> WeatherEntry {
-        let id = configuration.location?.id ?? "current"
-        let cached = WidgetWeatherData.load(id: id)
-
-        // Use cache if it's fresh enough for a preview.
-        if let cached,
-           Date().timeIntervalSince(cached.fetchedAt) < cacheStaleInterval {
-            return WeatherEntry(date: Date(), data: cached)
-        }
-
-        // Cache is stale or absent — run a real fetch so the preview is accurate.
-        // Fall back to stale cache or placeholder if the fetch fails.
-        return await fetchEntry(id: id, cached: cached) ?? WeatherEntry(date: Date(), data: cached ?? .placeholder)
-    }
-
-    func timeline(for configuration: ConfigurationAppIntent, in context: Context) async -> Timeline<WeatherEntry> {
-        let id  = configuration.location?.id ?? "current"
-        let now = Date()
-        let cached = WidgetWeatherData.load(id: id)
-
-        // Staleness guard: skip the network if cache is fresh AND the stored
-        // coordinate hasn't changed since the last fetch.
-        //
-        // IMPORTANT: a nil registry entry is NOT "location unchanged" — it means
-        // the main app hasn't run yet and written coordinates. In that case we must
-        // attempt a fetch so the widget can bootstrap itself via CLLocationManager.
-        let appGroupCoords = UserDefaults(suiteName: WidgetWeatherData.groupID)?
-            .dictionary(forKey: "saved_location_coords") as? [String: String]
-        let registryCoordString = appGroupCoords?[id]   // nil = never written by main app
-        let cacheCoordString    = cached.map { "\($0.lat),\($0.lon)" }
-
-        // Only treat location as unchanged when the registry actually has an entry
-        // that matches the cache. nil registry → force fetch.
-        let locationUnchanged = registryCoordString != nil && registryCoordString == cacheCoordString
-
-        if let cached,
-           locationUnchanged,
-           Date().timeIntervalSince(cached.fetchedAt) < cacheStaleInterval {
-            // Cache is fresh and coordinate hasn't moved — serve it and reschedule.
-            let nextRefresh = cached.fetchedAt.addingTimeInterval(cacheStaleInterval)
-            return Timeline(
-                entries: [WeatherEntry(date: now, data: cached)],
-                policy: .after(nextRefresh)
-            )
-        }
-
-        // Fetch fresh data.
-        if let entry = await fetchEntry(id: id, cached: cached) {
-            // Build a second entry 30 minutes out using the same data.
-            // This lets WidgetKit advance the display on schedule even if
-            // the next timeline() call is delayed by budget pressure.
-            let nextRefresh = now.addingTimeInterval(1800)
-            let futureEntry = WeatherEntry(date: nextRefresh, data: entry.data)
-            return Timeline(entries: [entry, futureEntry], policy: .after(nextRefresh))
-        }
-
-        // Fetch failed — show stale cache (or placeholder) and retry soon.
-        // Use 5 minutes on cold-start (no cache) so the widget recovers quickly
-        // once the user opens the main app and coordinates are written.
-        let retryInterval: TimeInterval = cached == nil ? 300 : 900
-        return Timeline(
-            entries: [WeatherEntry(date: now, data: cached ?? .placeholder)],
-            policy: .after(now.addingTimeInterval(retryInterval))
-        )
-    }
-}
-
-// MARK: - Shared Fetch Logic
-
-/* Fetches live weather for a location ID and returns a WeatherEntry.
- * Uses WeatherRepository.shared.fetchAll() — the exact same pipeline as the
- * main app — so symbol, condition, temperature, and high/low are always derived
- * by identical logic. Returns nil if coordinates can't be resolved or the fetch
- * throws. Writes the result to the shared App Group cache on success.
- *
- * Coordinate resolution priority:
- *  1. App Group registry (written by main app on every fetch)
- *  2. Cache lat/lon (from a previous successful widget fetch)
- *  3. CLLocationManager.lastKnownLocation (cold-start: main app never ran)
- * If all three are nil, returns nil — nothing we can do without a coordinate.
- */
-private func fetchEntry(id: String, cached: WidgetWeatherData?) async -> WeatherEntry? {
-    let now = Date()
-
-    let sharedDefaults = UserDefaults(suiteName: WidgetWeatherData.groupID)
-    let registry = sharedDefaults?.dictionary(forKey: "saved_location_coords") as? [String: String] ?? [:]
-    var lat: Double?
-    var lon: Double?
-
-    // 1. App Group registry — freshest source, written by the main app.
-    if let coords = registry[id]?.split(separator: ","), coords.count == 2 {
-        lat = Double(coords[0]); lon = Double(coords[1])
-    }
-
-    // 2. Cache — from a previous successful widget fetch.
-    if lat == nil || lon == nil {
-        lat = cached?.lat
-        lon = cached?.lon
-    }
-
-    // 3. CLLocationManager.lastKnownLocation — cold-start fallback for "current".
-    // Widget extensions cannot request authorization, but they can read the
-    // last-known location if the user already granted access to the main app.
-    // This lets the widget bootstrap itself the very first time, before the
-    // main app has written anything to the App Group.
-    if (lat == nil || lon == nil), id == "current" {
-        if let clCoord = lastKnownCLLocation() {
-            lat = clCoord.latitude
-            lon = clCoord.longitude
-            // Write these coordinates to the App Group so subsequent timeline()
-            // calls don't have to hit CLLocationManager again.
-            var coords = sharedDefaults?.dictionary(forKey: "saved_location_coords") as? [String: String] ?? [:]
-            coords[id] = "\(clCoord.latitude),\(clCoord.longitude)"
-            sharedDefaults?.set(coords, forKey: "saved_location_coords")
-        }
-    }
-
-    guard let lat, let lon else { return nil }
-
-    do {
-        let (cur, days, allHourly, _, _, _, alerts, _) = try await WeatherRepository.shared.fetchAll(lat: lat, lon: lon)
-        guard let firstDay = days.first else { return nil }
-
-        // Location name — prefer the dedicated current_location_name key for "current"
-        // (written by the main app's geocoder), then the saved names registry,
-        // then a fresh geocode, then stale cache as last resort.
-        let savedNames = sharedDefaults?.dictionary(forKey: "saved_location_names") as? [String: String] ?? [:]
-        var resolvedName: String
-        if id == "current",
-           let dedicatedName = sharedDefaults?.string(forKey: "current_location_name"),
-           !dedicatedName.isEmpty {
-            resolvedName = dedicatedName
-        } else if let appName = savedNames[id], !appName.isEmpty {
-            resolvedName = appName
-        } else if let geocoded = await geocodeCityName(lat: lat, lon: lon) {
-            resolvedName = geocoded
-        } else {
-            resolvedName = cached?.locationName ?? "—"
-        }
-
-        // SF symbol — mirrors WeatherViewModel.currentSFSymbol exactly.
-        // NOAA hourly shortForecast is the primary source; falls through to
-        // cur.description then WMO if the hourly slot is unavailable.
-        let cal = Calendar.current
-        let nowHour = allHourly.first(where: {
-            cal.isDateInToday($0.time) &&
-            cal.component(.hour, from: $0.time) == cal.component(.hour, from: Date())
-        })
-        let currentSymbol: String = {
-            // Pre-resolved table symbol is most accurate
-            if let h = nowHour, let sym = h.resolvedSymbol { return sym }
-            if let h = nowHour, let sym = noaaSFSymbol(condition: h.shortForecast, isDay: h.isDay) {
-                return sym
-            }
-            if let sym = noaaSFSymbol(condition: cur.description, isDay: cur.isDay) {
-                return sym
-            }
-            return wmoSFSymbol(code: cur.weatherCode, isDay: cur.isDay)
-        }()
-
-        // Alert icon for the widget header slot.
-        let topAlert = alerts.first
-        let alertCfg = topAlert.map { NWSAlert.displayConfig(for: $0.event) }
-        let alertRGBA = alertCfg.map { UIColor($0.color).rgbaComponents }
-
-        let fresh = WidgetWeatherData(
-            id:                 id,
-            lat:                lat,
-            lon:                lon,
-            temperature:        cur.temperature,       // NOAA station temp preferred by buildCurrentConditions
-            high:               firstDay.high,         // resolvedHigh from NOAA prose in buildDaily
-            low:                firstDay.low,          // resolvedLow  from NOAA prose in buildDaily
-            condition:          cur.description,       // NOAA-resolved label (not wmoDescription)
-            sfSymbol:           currentSymbol,
-            precipProbability:  firstDay.precipProbability,
-            locationName:       resolvedName,
-            windGusts:          cur.windGusts,
-            isDay:              cur.isDay,
-            accumDisplayString: firstDay.accumulation.hasAccumulation ? firstDay.accumulation.displayString() : nil,
-            dayProse:           firstDay.dayProse,
-            nightProse:         firstDay.nightProse,
-            fetchedAt:          now,
-            alertSymbol:        alertCfg?.symbol,
-            alertColorRed:      alertRGBA?.r,
-            alertColorGreen:    alertRGBA?.g,
-            alertColorBlue:     alertRGBA?.b
-        )
-        fresh.save()
-        return WeatherEntry(date: now, data: fresh)
-    } catch {
-        return nil
-    }
-}
-
-/* Returns the last-known device location from CLLocationManager without
- * requesting authorization. Works in widget extensions when the user has
- * already granted location access to the main app target.
- * Returns nil when authorization has never been granted or location is unavailable.
- */
-private func lastKnownCLLocation() -> CLLocationCoordinate2D? {
-    let manager = CLLocationManager()
-    // Authorization status is shared across the app group — if the main app
-    // was granted .authorizedWhenInUse or .authorizedAlways, the widget can read.
-    guard manager.authorizationStatus == .authorizedWhenInUse
-       || manager.authorizationStatus == .authorizedAlways else { return nil }
-    return manager.location?.coordinate
-}
-
-/* Reverse-geocodes a coordinate to the nearest city name using CLGeocoder.
- * Returns nil if geocoding fails, so the caller can fall back gracefully.
- */
-private func geocodeCityName(lat: Double, lon: Double) async -> String? {
-    let location  = CLLocation(latitude: lat, longitude: lon)
-    let geocoder  = CLGeocoder()
-    guard let placemark = try? await geocoder.reverseGeocodeLocation(location).first else { return nil }
-    let city  = placemark.locality ?? ""
-    let state = placemark.administrativeArea ?? ""
-    return city.isEmpty ? (state.isEmpty ? nil : state) : city
-}
 
 struct WeatherEntry: TimelineEntry {
     let date: Date
-    let data: WidgetWeatherData
+    let id: String
+    let name: String
+    let forecast: Forecast?
+    let units: Units
 }
 
-// MARK: - Widget Configuration
+struct Provider: AppIntentTimelineProvider {
+    private static let maxAge: TimeInterval = 20 * 60
 
-struct WhiteoutWeatherWidgets: Widget {
-    let kind = "WhiteoutWeatherWidgets"
+    func placeholder(in context: Context) -> WeatherEntry {
+        WeatherEntry(date: .now, id: "current", name: "Crystal Mountain", forecast: .sample, units: Units())
+    }
 
-    var body: some WidgetConfiguration {
-        AppIntentConfiguration(kind: kind, intent: ConfigurationAppIntent.self, provider: Provider()) { entry in
-            WidgetEntryView(entry: entry)
-                .containerBackground(for: .widget) {
-                    WidgetBackground(condition: entry.data.condition, isDay: entry.data.isDay)
-                }
+    func snapshot(for configuration: ConfigurationAppIntent, in context: Context) async -> WeatherEntry {
+        let entry = await entry(for: configuration.location?.id ?? "current")
+        return context.isPreview && entry.forecast == nil ? placeholder(in: context) : entry
+    }
+
+    func timeline(for configuration: ConfigurationAppIntent, in context: Context) async -> Timeline<WeatherEntry> {
+        let first = await entry(for: configuration.location?.id ?? "current")
+        guard let forecast = first.forecast else {
+            return Timeline(entries: [first], policy: .after(.now.addingTimeInterval(10 * 60)))
         }
-        //.contentMarginsDisabled()
-        .supportedFamilies([.systemSmall, .systemMedium, .accessoryCircular])
+        // The current temperature comes from the hourly forecast, so it can advance without a fetch.
+        let next = (1...3).map { i in
+            let hour = (Date.now.timeIntervalSince1970 / 3600).rounded(.down) + Double(i)
+            return WeatherEntry(date: Date(timeIntervalSince1970: hour * 3600), id: first.id, name: first.name,
+                                forecast: forecast, units: first.units)
+        }
+        return Timeline(entries: [first] + next, policy: .after(.now.addingTimeInterval(30 * 60)))
+    }
+
+    private func entry(for id: String) async -> WeatherEntry {
+        var place = PlaceRegistry.coordinate(id)
+        if place == nil, id == "current" {
+            // First run, before the app has saved anything.
+            let m = CLLocationManager()
+            if [.authorizedWhenInUse, .authorizedAlways].contains(m.authorizationStatus), let c = m.location?.coordinate {
+                place = (c.latitude, c.longitude)
+                PlaceRegistry.writeCurrent(latitude: c.latitude, longitude: c.longitude)
+            }
+        }
+        // A removed resort has no coordinates, and its last forecast should not linger.
+        var forecast = place.flatMap { ForecastCache.load(id, near: $0.latitude, $0.longitude) }
+        if let place {
+            let moved = forecast.map { abs($0.latitude - place.latitude) > 0.02 || abs($0.longitude - place.longitude) > 0.02 } ?? true
+            let old = forecast.map { Date.now.timeIntervalSince($0.fetchedAt) > Self.maxAge } ?? true
+            if moved || old, let fresh = try? await NOAAClient.shared.forecast(latitude: place.latitude, longitude: place.longitude,
+                                                                                     previous: forecast) {
+                forecast = fresh
+                ForecastCache.save(fresh, id: id)
+            }
+        }
+        return WeatherEntry(date: .now, id: id, name: PlaceRegistry.name(id) ?? (id == "current" ? "My location" : ""),
+                            forecast: forecast, units: AppSettings.sharedUnits())
     }
 }
 
-// MARK: - Entry View Router
+struct WhiteoutWeatherWidgets: Widget {
+    var body: some WidgetConfiguration {
+        AppIntentConfiguration(kind: "WhiteoutWeatherWidgets", intent: ConfigurationAppIntent.self, provider: Provider()) { entry in
+            WidgetEntryView(entry: entry)
+                .containerBackground(Theme.board, for: .widget)
+                .environment(\.colorScheme, .dark)
+        }
+        .configurationDisplayName("Snow this week")
+        .description("New snow for one resort, day by day.")
+        .supportedFamilies([.systemSmall, .systemMedium, .accessoryCircular, .accessoryRectangular])
+    }
+}
+
+// MARK: - Views
 
 struct WidgetEntryView: View {
     let entry: WeatherEntry
-    @Environment(\.widgetFamily) var family
+    @Environment(\.widgetFamily) private var family
 
     var body: some View {
         Group {
-            switch family {
-            case .accessoryCircular: LockScreenWidget(data: entry.data)
-            case .systemMedium:      MediumWidget(entry: entry)
-            default:                 SmallWidget(entry: entry)
+            if let f = entry.forecast, let today = f.upcoming(from: entry.date).first {
+                let days = f.upcoming(from: entry.date)
+                switch family {
+                case .accessoryCircular:    Circular(today: today, units: entry.units)
+                case .accessoryRectangular: Rectangular(entry: entry, today: today, days: days)
+                case .systemMedium:
+                    HStack(alignment: .top, spacing: 16) {
+                        Panel(entry: entry, forecast: f, today: today, days: days).frame(width: 132)
+                        Words(day: today)
+                    }
+                default: Panel(entry: entry, forecast: f, today: today, days: days)
+                }
+            } else if family == .accessoryCircular {
+                Image(systemName: "snowflake")
+            } else {
+                Text(entry.name.isEmpty ? "This resort was removed. Edit the widget to pick another." : "Open Whiteout to load the forecast").font(.system(size: 15, weight: .semibold))
             }
-        }
-        .widgetURL(URL(string: "wildcat-weather://location/\(entry.data.id)"))
-    }
-}
-
-// MARK: - Lock Screen Widget (.accessoryCircular)
-// Gauge from low to high with current temp. SF symbol in the center.
-
-struct LockScreenWidget: View {
-    let data: WidgetWeatherData
-    private let settings = AppSettings.shared
-
-    var body: some View {
-        let temp = settings.temperature(data.temperature)
-        let lo   = settings.temperature(data.low)
-        let hi   = settings.temperature(data.high)
-        Gauge(value: temp, in: lo...max(hi, lo + 1)) {
-            EmptyView()
-        } currentValueLabel: {
-            Image(systemName: data.sfSymbol)
-        } minimumValueLabel: {
-            Text("\(Int(lo))")
-        } maximumValueLabel: {
-            Text("\(Int(hi))")
-        }
-        .gaugeStyle(.accessoryCircular)
-    }
-}
-
-// MARK: - Small Widget (.systemSmall)
-
-struct SmallWidget: View {
-    let entry: WeatherEntry
-
-    var body: some View {
-        WeatherInfoPanel(data: entry.data)
-    }
-}
-
-// MARK: - Medium Widget (.systemMedium)
-// Left half: WeatherInfoPanel. Right half: NOAA prose forecast.
-
-struct MediumWidget: View {
-    let entry: WeatherEntry
-
-    var body: some View {
-        HStack(spacing: 0) {
-            WeatherInfoPanel(data: entry.data)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Rectangle()
-                .fill(.white.opacity(0.15))
-                .frame(width: 1)
-                .padding(.vertical, 16)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("FORECAST")
-                    .font(.system(size: 9, weight: .black))
-                    .foregroundStyle(.white.opacity(0.5))
-
-                Text(entry.data.dayProse.isEmpty ? entry.data.nightProse : entry.data.dayProse)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(.white)
-                    .lineLimit(6)
-
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14)
         }
         .foregroundStyle(.white)
+        .widgetURL(URL(string: "wildcat-weather://location/\(entry.id)"))
     }
 }
 
-// MARK: - Shared Info Panel
-// Used by both the small and medium widgets.
-
-struct WeatherInfoPanel: View {
-    let data: WidgetWeatherData
-    private let settings = AppSettings.shared
-
-    private var alertColor: Color? {
-        guard let r = data.alertColorRed,
-              let g = data.alertColorGreen,
-              let b = data.alertColorBlue else { return nil }
-        return Color(red: r, green: g, blue: b)
-    }
+private struct Panel: View {
+    let entry: WeatherEntry
+    let forecast: Forecast
+    let today: ForecastDay
+    let days: [ForecastDay]
 
     var body: some View {
+        let u = entry.units
+        let top = max(8, days.map(\.snow.high).max() ?? 0)
+        let alert = forecast.activeAlerts(at: entry.date).first?.display
         VStack(alignment: .leading, spacing: 0) {
-            
-            // TOP: Header (Pinned)
             HStack(spacing: 4) {
-                if data.id == "current" {
-                    Image(systemName: "location.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.85))
-                }
-                Text(data.locationName)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .lineLimit(1)
-                Spacer()
-                // alert
+                if entry.id == "current" { Image(systemName: "location.fill").font(.system(size: 10)) }
+                Text(entry.name).font(.system(size: 13, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+                if let alert { Image(systemName: alert.symbol).font(.system(size: 14)).foregroundStyle(alert.color) }
             }
-            .shadow(color: .black.opacity(0.3), radius: 2)
-            .overlay(alignment: .topTrailing) {
-                if let symbol = data.alertSymbol, let color = alertColor {
-                    Image(systemName: symbol)
-                        .font(.system(size: 20))
-                        .foregroundStyle(color)
-                }
-            }
-
-            // GAP A: Equal to Gap B
-            Spacer(minLength: 10)
-
-            // MIDDLE: The Bundle (Centered between Header and Temp)
-            VStack(spacing: 2) {
-                let hasPrecip = data.precipProbability >= 20
-                
-                Image(systemName: data.sfSymbol)
-                    .renderingMode(.original)
-                    // Downsize icon slightly if precip is present (42 -> 34)
-                    .font(.system(size: hasPrecip ? 34 : 42))
-                    .frame(width: 45, height: hasPrecip ? 34 : 42)
-                    .shadow(color: .black.opacity(0.3), radius: 2)
-
-                if hasPrecip {
-                    Spacer(minLength: 2)
-                    
-                    HStack(spacing: 2) {
-                        Image(systemName: "drop.fill")
-                            .font(.system(size: 10))
-                        Text("\(data.precipProbability)%")
-                            .font(.system(size: 11, weight: .bold))
+            .foregroundStyle(Theme.muted)
+            Text(u.snowWithUnit(today))
+                .font(.system(size: 40, weight: .heavy)).tracking(-1.5)
+                .lineLimit(1).minimumScaleFactor(0.5)
+            Text([forecast.current(at: entry.date).map { "\(u.degrees($0.temperature)) now" }, "gusts \(u.speed(today.gust))"]
+                .compactMap(\.self).joined(separator: ", "))
+                .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.muted)
+                .lineLimit(1).minimumScaleFactor(0.8)
+            Spacer(minLength: 6)
+            HStack(alignment: .bottom, spacing: 4) {
+                ForEach(Array(days.enumerated()), id: \.element.id) { i, d in
+                    VStack(spacing: 3) {
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(i == 0 ? .white : d.isEstimate ? Theme.estimate : Theme.snow)
+                            .frame(height: max(2, 34 * d.snow.high / top))
+                        Text(Units.dayName(d.date, in: forecast, short: true, now: .distantPast).prefix(1))
+                            .font(.system(size: 11, weight: .semibold)).foregroundStyle(i == 0 ? .white : Theme.muted)
                     }
-                    .foregroundStyle(.cyan)
-                    .shadow(color: .black.opacity(0.3), radius: 2)
-                    .transition(.opacity)
+                    .frame(maxWidth: .infinity)
                 }
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 42)
-
-            // GAP B: Equal to Gap A
-            Spacer(minLength: 10)
-
-            Text("\(Int(settings.temperature(data.temperature).rounded()))°")
-                .font(.system(size: 38, weight: .medium, design: .rounded))
-                .shadow(color: .black.opacity(0.25), radius: 2)
-                .frame(maxWidth: .infinity)
-
-            // Separates Temp from Footer
-            //Spacer(minLength: 0)
-
-            // BOTTOM: H/L or Accumulation (Pinned)
-            VStack(alignment: .leading, spacing: 2) {
-                if let accum = data.accumDisplayString, !accum.isEmpty {
-                    HStack(spacing: 4) {
-                        Text("\(Int(settings.temperature(data.low).rounded()))° | \(Int(settings.temperature(data.high).rounded()))°")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.85))
-                        Text(accum)
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.cyan.opacity(0.9))
-                    }
-                } else {
-                    Text("L:\(Int(settings.temperature(data.low).rounded()))°  H:\(Int(settings.temperature(data.high).rounded()))°")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
-                }
-            }
-            .shadow(color: .black.opacity(0.3), radius: 2)
         }
-        .frame(maxWidth: .infinity, minHeight: 142, maxHeight: 142, alignment: .top)
+        .accessibilityElement()
+        .accessibilityLabel("\(entry.name), \(u.spoken(today)) today, gusts \(u.speed(today.gust)) \(u.speedUnit)")
     }
 }
 
-// MARK: - Widget Background Gradient
-
-struct WidgetBackground: View {
-    let condition: String
-    let isDay: Bool
-
+private struct Words: View {
+    let day: ForecastDay
     var body: some View {
-        let resolvedCondition = WeatherCondition.fromCondition(condition) ?? .clear
-        let resolvedTime = WeatherTimeOfDay.from(isDay: isDay)
-        let colors = weatherGradientColors(condition: resolvedCondition, timeOfDay: resolvedTime)
-        LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-        
-        // Darkens gradient for readability
-        Color.black.opacity(0.1)
+        VStack(alignment: .leading, spacing: 3) {
+            if let p = day.periods.first {
+                Text(p.name).font(.system(size: 13, weight: .bold))
+                Text(p.text).font(.system(size: 13)).foregroundStyle(Color(hex: 0xE8EDF0)).minimumScaleFactor(0.85)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-// MARK: - UIColor RGBA Helper
+private struct Circular: View {
+    let today: ForecastDay
+    let units: Units
+    var body: some View {
+        ZStack {
+            AccessoryWidgetBackground()
+            VStack(spacing: 0) {
+                Image(systemName: "snowflake").font(.system(size: 13, weight: .semibold))
+                Text(units.snow(today)).font(.system(size: 18, weight: .heavy))
+                    .lineLimit(1).minimumScaleFactor(0.5).padding(.horizontal, 4)
+                Text(units.isMetric ? "cm" : "in").font(.system(size: 10, weight: .semibold))
+            }
+        }
+        .accessibilityElement().accessibilityLabel(units.spoken(today) + " today")
+    }
+}
 
-/* Extracts linear sRGB components from any SwiftUI Color via UIColor.
- * Used to store alert colors in WidgetWeatherData (which must be Codable).
- * SwiftUI.Color itself is not Codable, so we persist raw doubles and rebuild.
- */
-extension UIColor {
-    var rgbaComponents: (r: Double, g: Double, b: Double, a: Double) {
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        getRed(&r, green: &g, blue: &b, alpha: &a)
-        return (Double(r), Double(g), Double(b), Double(a))
+private struct Rectangular: View {
+    let entry: WeatherEntry
+    let today: ForecastDay
+    let days: [ForecastDay]
+    var body: some View {
+        let u = entry.units
+        VStack(alignment: .leading, spacing: 0) {
+            Text(entry.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+            Text("\(u.snowWithUnit(today)) today").font(.system(size: 20, weight: .heavy)).lineLimit(1).minimumScaleFactor(0.7)
+            Text("\(u.total(days)) this week").font(.system(size: 14))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: - Gallery sample
+
+extension Forecast {
+    static var sample: Forecast {
+        let cal = Calendar.current, today = cal.startOfDay(for: .now)
+        let snow: [(Double, Double)] = [(5, 9), (17, 27), (2, 5), (0, 0), (4, 9), (4, 10), (1, 4)]
+        let days = snow.enumerated().map { i, s in
+            let date = cal.date(byAdding: .day, value: i, to: today)!
+            return ForecastDay(date: date, snow: SnowRange(low: s.0, high: s.1), isEstimate: i > 3, isSnowMissing: false, rain: 0,
+                               high: 23, low: 18, gust: 22, isAfterLifts: false, feelsLike: 9, snowLevel: 2100, condition: "Snow", isNightOnly: false,
+                               periods: i > 0 ? [] : [ForecastPeriod(name: "Today", start: date, isDaytime: true, temperature: 23,
+                                                                     short: "Snow", text: "Snow, heavy at times. High near 23. New snow accumulation of 5 to 9 inches possible.")],
+                               blocks: [], sunrise: nil, sunset: nil)
+        }
+        let hour = ForecastHour(date: .now, temperature: 22, feelsLike: 12, gust: 18, snow: 0.5, liquid: 0, isRain: false, snowLevel: 2100)
+        return Forecast(latitude: 0, longitude: 0, timeZoneID: TimeZone.current.identifier, fetchedAt: .now,
+                        hours: [hour], days: days, alerts: [])
     }
 }

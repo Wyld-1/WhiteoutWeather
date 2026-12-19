@@ -1,36 +1,16 @@
 /* AlertModel.swift
  * Whiteout Weather
  *
- * NWS Alerts API integration.
- * Fetches active alerts for a coordinate from api.weather.gov,
- * maps every known event type to a display configuration,
- * and sorts by severity so the most critical alerts surface first.
- *
- * Endpoint: GET https://api.weather.gov/alerts/active?point={lat},{lon}
- * No API key required. Only "Actual" status alerts are surfaced.
+ * A National Weather Service alert, and the symbol and color each kind is shown with.
+ * Fetching lives in NOAAClient.
  */
 
-import Foundation
 import SwiftUI
 
-// MARK: - Severity
+nonisolated enum NWSAlertSeverity: Int, Comparable, Codable, Sendable {
+    case extreme, severe, moderate, minor, unknown
 
-/* NWS CAP severity levels, ordered from most to least critical.
- * Used for sorting: lower rawValue = higher priority.
- */
-enum NWSAlertSeverity: Int, Comparable, Decodable {
-    case extreme  = 0
-    case severe   = 1
-    case moderate = 2
-    case minor    = 3
-    case unknown  = 4
-
-    static func < (lhs: NWSAlertSeverity, rhs: NWSAlertSeverity) -> Bool {
-        lhs.rawValue < rhs.rawValue
-    }
-
-    init(from decoder: Decoder) throws {
-        let raw = try decoder.singleValueContainer().decode(String.self)
+    init(_ raw: String?) {
         switch raw {
         case "Extreme":  self = .extreme
         case "Severe":   self = .severe
@@ -40,58 +20,23 @@ enum NWSAlertSeverity: Int, Comparable, Decodable {
         }
     }
 
-    /* Three-level background opacity for the alert banner tint.
-     * Extreme/Severe → strong, Moderate → mid, Minor/Unknown → subtle.
-     */
-    var backgroundOpacity: Double {
-        switch self {
-        case .extreme:          return 0.60
-        case .severe:           return 0.40
-        case .moderate, .minor, .unknown: return 0.15
-        }
-    }
-
-    /* Border opacity stays at 100% regardless of severity — always clear. */
-    var borderOpacity: Double { 1.0 }
-
-    /* Human-readable severity label for the alert detail sheet subtitle. */
-    var label: String {
-        switch self {
-        case .extreme:  return "Extreme Warning"
-        case .severe:   return "Severe Warning"
-        case .moderate: return "Moderate Advisory"
-        case .minor:    return "Minor Advisory"
-        case .unknown:  return "Weather Alert"
-        }
-    }
+    static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
 }
 
-// MARK: - Display Config
-
-/* Visual configuration for a single alert type.
- * Symbol is an SF symbol name; color drives both border and background tint.
- */
-struct AlertDisplayConfig {
+nonisolated struct AlertDisplayConfig {
     let symbol: String
     let color: Color
-    let title: String           // Short display title, overrides the raw event name.
+    let title: String
 }
 
-// MARK: - NWSAlert
-
-struct NWSAlert: Identifiable {
+nonisolated struct NWSAlert: Identifiable, Codable, Sendable, Equatable {
     let id: String
     let event: String
     let severity: NWSAlertSeverity
-    let headline: String        // Short NWS headline, e.g. "Wind Advisory in effect until 6 PM PDT"
-    let description: String     // Full NWS descriptive text shown in the detail sheet
+    let description: String
+    let ends: Date?
 
-    /* Resolves the display configuration for this alert's event type.
-     * Falls back to a generic warning icon for unknown event names.
-     */
-    var display: AlertDisplayConfig {
-        NWSAlert.displayConfig(for: event)
-    }
+    var display: AlertDisplayConfig { Self.displayConfig(for: event) }
 
     // MARK: Event → Display mapping
 
@@ -217,72 +162,5 @@ struct NWSAlert: Identifiable {
 
         // MARK: Generic fallback
         return AlertDisplayConfig(symbol: "exclamationmark.triangle.fill", color: .yellow, title: event)
-    }
-}
-
-// MARK: - JSON Decodable DTOs
-
-private struct AlertsResponse: Decodable {
-    let features: [AlertFeature]
-}
-
-private struct AlertFeature: Decodable {
-    let id: String
-    let properties: AlertProperties
-}
-
-private struct AlertProperties: Decodable {
-    let event: String
-    let severity: NWSAlertSeverity
-    let headline: String?
-    let description: String?    // Full alert text; may be nil for some product types
-    let status: String          // "Actual" | "Exercise" | "System" | "Test" | "Draft"
-    let messageType: String     // "Alert" | "Update" | "Cancel" | "Ack" | "Error"
-}
-
-// MARK: - NWSAlertClient
-
-/* Fetches active NWS alerts for a coordinate.
- * Results are filtered to "Actual" + "Alert"/"Update" only and sorted by severity.
- * Returns an empty array (never throws) on any network or parse error — alerts
- * are supplemental and should never block the main weather display.
- */
-actor NWSAlertClient {
-    static let shared = NWSAlertClient()
-
-    func fetchAlerts(lat: Double, lon: Double) async -> [NWSAlert] {
-        // NWS API requires no more than 4 decimal places.
-        let latStr = String(format: "%.4f", lat)
-        let lonStr = String(format: "%.4f", lon)
-        guard let url = URL(string: "https://api.weather.gov/alerts/active?point=\(latStr),\(lonStr)") else {
-            return []
-        }
-
-        var request = URLRequest(url: url)
-        request.setValue("WhiteoutWeather/1.0 (contact@example.com)", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/geo+json", forHTTPHeaderField: "Accept")
-        request.timeoutInterval = 10
-
-        do {
-            let (data, _) = try await URLSession.shared.data(for: request)
-            let response = try JSONDecoder().decode(AlertsResponse.self, from: data)
-
-            return response.features
-                .filter { $0.properties.status == "Actual" &&
-                          ($0.properties.messageType == "Alert" || $0.properties.messageType == "Update") }
-                .map { feature in
-                    NWSAlert(
-                        id:          feature.id,
-                        event:       feature.properties.event,
-                        severity:    feature.properties.severity,
-                        headline:    feature.properties.headline ?? feature.properties.event,
-                        description: feature.properties.description ?? ""
-                    )
-                }
-                .sorted { $0.severity < $1.severity }
-
-        } catch {
-            return []
-        }
     }
 }

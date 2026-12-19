@@ -2,11 +2,12 @@
 //  SkiResorts.swift
 //  Whiteout Weather
 //
-//  Named ski area → coordinate lookup for WA, OR, ID, MT, UT.
+//  Every named US ski area and where it is.
 
 internal import CoreLocation
 
-struct SkiResort {
+struct SkiResort: Identifiable {
+    var id: String { name + state }
     let name: String
     let state: String
     let coordinate: CLLocationCoordinate2D
@@ -285,6 +286,17 @@ let skiResorts: [SkiResort] = [
     SkiResort(name: "Mad River Mountain",   state: "OH", coordinate: .init(latitude: 40.3140, longitude: -83.6780)),
     SkiResort(name: "Snow Trails",          state: "OH", coordinate: .init(latitude: 40.7050, longitude: -82.5170)),
 
+    // MARK: Oregon
+    SkiResort(name: "Anthony Lakes",       state: "OR", coordinate: .init(latitude: 44.9640, longitude: -118.2310)),
+    SkiResort(name: "Cooper Spur",         state: "OR", coordinate: .init(latitude: 45.4230, longitude: -121.6030)),
+    SkiResort(name: "Hoodoo",              state: "OR", coordinate: .init(latitude: 44.4080, longitude: -121.8720)),
+    SkiResort(name: "Mt. Ashland",         state: "OR", coordinate: .init(latitude: 42.0810, longitude: -122.7050)),
+    SkiResort(name: "Mt. Bachelor",        state: "OR", coordinate: .init(latitude: 43.9790, longitude: -121.6886)),
+    SkiResort(name: "Mt. Hood Meadows",    state: "OR", coordinate: .init(latitude: 45.3310, longitude: -121.6650)),
+    SkiResort(name: "Mt. Hood Skibowl",    state: "OR", coordinate: .init(latitude: 45.3020, longitude: -121.7730)),
+    SkiResort(name: "Timberline Lodge",    state: "OR", coordinate: .init(latitude: 45.3311, longitude: -121.7110)),
+    SkiResort(name: "Willamette Pass",     state: "OR", coordinate: .init(latitude: 43.6010, longitude: -122.0360)),
+
     // MARK: Pennsylvania
     SkiResort(name: "Bear Creek",           state: "PA", coordinate: .init(latitude: 40.4800, longitude: -75.5500)),
     SkiResort(name: "Blue Knob",            state: "PA", coordinate: .init(latitude: 40.3150, longitude: -78.5600)),
@@ -396,12 +408,61 @@ let skiResorts: [SkiResort] = [
     SkiResort(name: "White Pine",           state: "WY", coordinate: .init(latitude: 42.7890, longitude: -109.5860)),
 ]
 
-// Fuzzy-search ski resorts by name. Returns best matches up to `limit`.
-func searchSkiResorts(_ query: String, limit: Int = 5) -> [SkiResort] {
-    guard !query.isEmpty else { return [] }
-    let q = query.lowercased()
-    return skiResorts
-        .filter { $0.name.lowercased().contains(q) || $0.state.lowercased() == q }
-        .prefix(limit)
-        .map { $0 }
+enum ResortSearch {
+    static let stateNames: [String: String] = [
+        "AK": "Alaska", "AZ": "Arizona", "CA": "California", "CO": "Colorado", "CT": "Connecticut", "IA": "Iowa",
+        "ID": "Idaho", "IL": "Illinois", "IN": "Indiana", "KY": "Kentucky", "MA": "Massachusetts", "MD": "Maryland",
+        "ME": "Maine", "MI": "Michigan", "MN": "Minnesota", "MO": "Missouri", "MT": "Montana", "NC": "North Carolina",
+        "NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico", "NV": "Nevada", "NY": "New York", "OH": "Ohio",
+        "OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island", "SD": "South Dakota", "TN": "Tennessee",
+        "UT": "Utah", "VA": "Virginia", "VT": "Vermont", "WA": "Washington", "WI": "Wisconsin",
+        "WV": "West Virginia", "WY": "Wyoming",
+    ]
+
+    /* What people call a place when it isn't the name on the list. */
+    static let aliases: [String: [String]] = [
+        "Snoqualmie Pass": ["Summit at Snoqualmie", "Alpental", "Hyak"],
+        "Palisades Tahoe": ["Squaw Valley", "Olympic Valley"],
+        "Arapahoe Basin": ["A-Basin", "A Basin"],
+    ]
+
+    // Built once, so a keystroke is only a string comparison.
+    private static let index: [(resort: SkiResort, names: [String], state: String)] = skiResorts
+        .map { r in (r, ([r.name] + (aliases[r.name] ?? [])).map { fold($0) }, fold(stateNames[r.state] ?? "")) }
+
+    static let byState: [(state: String, resorts: [SkiResort])] = Dictionary(grouping: skiResorts, by: \.state)
+        .map { (stateNames[$0.key] ?? $0.key, $0.value.sorted { $0.name < $1.name }) }
+        .sorted { $0.state < $1.state }
+
+    static func matches(_ query: String) -> [SkiResort] {
+        let q = fold(query)
+        guard !q.isEmpty else { return [] }
+        func rank(_ e: (resort: SkiResort, names: [String], state: String)) -> Int? {
+            if e.names.contains(where: { $0.hasPrefix(q) }) { return 0 }
+            if e.names.contains(where: { $0.contains(" " + q) }) { return 1 }
+            if e.resort.state.lowercased() == q || (q.count > 2 && e.state.hasPrefix(q)) { return 2 }
+            return q.count > 2 && e.names.contains(where: { $0.contains(q) }) ? 3 : nil
+        }
+        var found: [(rank: Int, resort: SkiResort)] = []
+        for e in index { if let r = rank(e) { found.append((r, e.resort)) } }
+        return found.sorted { $0.rank == $1.rank ? $0.resort.name < $1.resort.name : $0.rank < $1.rank }.map { $0.resort }
+    }
+
+    static func nearest(to c: CLLocationCoordinate2D, count: Int = 10) -> [SkiResort] {
+        let here = CLLocation(latitude: c.latitude, longitude: c.longitude)
+        var found: [(resort: SkiResort, meters: Double)] = []
+        for r in skiResorts {
+            let meters = here.distance(from: CLLocation(latitude: r.coordinate.latitude, longitude: r.coordinate.longitude))
+            if meters < 500_000 { found.append((r, meters)) }
+        }
+        return found.sorted { $0.meters < $1.meters }.prefix(count).map { $0.resort }
+    }
+
+    /* "Mt Baker", "mount baker" and "Mt. Baker" are the same place. */
+    private static func fold(_ s: String) -> String {
+        let plain = s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil).lowercased()
+            .replacingOccurrences(of: ".", with: "").replacingOccurrences(of: "'", with: "").replacingOccurrences(of: "’", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        return plain.hasPrefix("mount ") ? "mt " + plain.dropFirst(6) : plain
+    }
 }

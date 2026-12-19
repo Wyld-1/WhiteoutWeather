@@ -31,9 +31,10 @@ Of course! Our Beta version will launch on **Apple TestFlight** in a couple of d
 
 ### Weather data
 
-Provided by [NOAA](https://www.weather.gov) and [Open-Meteo](https://open-meteo.com).
+Provided by [NOAA](https://www.weather.gov).
 - **NOAA forecast.weather.gov**, of course. We take as much as possible from the pros, including all written forecasts, 7-day symbols, and accumulation percent and amount.
-- **Open-Meteo** we use as a background agent. You'll see this data in the hourly forecast, sunset/sunrise times, and wind data.
+- **NOAA api.weather.gov** gives us the hourly snow, wind and temperature numbers, plus alerts. Where NOAA hasn't written a snow range yet, we estimate one from its hourly amounts and mark it as an estimate.
+- **Sunrise and sunset** are calculated in the app.
 
 ---
 

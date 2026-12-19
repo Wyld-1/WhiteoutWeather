@@ -1,76 +1,79 @@
 /* LocationManager.swift
  * Whiteout Weather
  *
- * Thin CoreLocation wrapper that publishes the user's current coordinate.
- * Requests kilometer-level accuracy — sufficient for weather and avoids
- * triggering the high-accuracy location prompt.
- *
- * Uses startUpdatingLocation/stopUpdatingLocation rather than the one-shot
- * requestLocation() API, which can silently fail to deliver when the system
- * believes it already has a recent enough fix — causing the current-location
- * page to hang on the loading graphic indefinitely.
+ * Finds the phone once, to about a kilometer, and always ends in an answer:
+ * found, denied, or gave up.
  */
 
 internal import CoreLocation
-import Combine
+import Observation
 
-@Observable
-final class LocationManager: NSObject, CLLocationManagerDelegate {
+@MainActor @Observable
+final class LocationManager: NSObject, @MainActor CLLocationManagerDelegate {
+    enum State: Equatable { case idle, locating, found, denied, failed }
 
-    var coordinate: CLLocationCoordinate2D?
-    var authorizationStatus: CLAuthorizationStatus = .notDetermined
-    var locationError: Error?
+    private(set) var state: State = .idle
+    private(set) var coordinate: CLLocationCoordinate2D?
+    @ObservationIgnored var onFix: ((CLLocationCoordinate2D) -> Void)?
 
-    private let manager = CLLocationManager()
-    // Guards against acting on stale cached fixes (>5 min old).
-    private let maxLocationAge: TimeInterval = 300
+    @ObservationIgnored private let manager = CLLocationManager()
+    @ObservationIgnored private var timeout: Task<Void, Never>?
 
     override init() {
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyKilometer
+        if [.denied, .restricted].contains(manager.authorizationStatus) { state = .denied }
     }
 
-    /* Starts a location update session, or prompts for permission if not yet
-     * determined. Stops updating as soon as the first acceptable fix arrives.
-     * This is more reliable than requestLocation(), which can silently drop
-     * the request when the OS thinks a cached fix is still valid.
-     */
-    func requestLocation() {
+    func locate() {
         switch manager.authorizationStatus {
-        case .authorizedWhenInUse, .authorizedAlways:
-            manager.startUpdatingLocation()
         case .notDetermined:
+            state = .locating
             manager.requestWhenInUseAuthorization()
+        case .denied, .restricted:
+            state = .denied
         default:
-            break
+            // A fix from the last half hour is plenty for a forecast.
+            if let last = manager.location, -last.timestamp.timeIntervalSinceNow < 1800 { accept(last) }
+            if coordinate == nil { state = .locating }
+            manager.startUpdatingLocation()
+            timeout?.cancel()
+            timeout = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(10))
+                guard !Task.isCancelled, let self else { return }
+                self.manager.stopUpdatingLocation()
+                if self.state == .locating { self.state = .failed }
+            }
         }
     }
 
-    // MARK: CLLocationManagerDelegate
+    private func accept(_ location: CLLocation) {
+        coordinate = location.coordinate
+        state = .found
+        onFix?(location.coordinate)
+    }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let location = locations.last else { return }
-        // Reject fixes that are too old — the OS sometimes delivers a cached
-        // fix from minutes ago, which would prevent a fresh fetch from firing.
-        let age = -location.timestamp.timeIntervalSinceNow
-        guard age < maxLocationAge else { return }
+        guard let location = locations.last, -location.timestamp.timeIntervalSinceNow < 300 else { return }
         manager.stopUpdatingLocation()
-        coordinate = location.coordinate
+        timeout?.cancel()
+        accept(location)
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        // "Unknown" only means not yet. The timeout covers it.
+        if (error as? CLError)?.code == .locationUnknown { return }
         manager.stopUpdatingLocation()
-        // kCLErrorLocationUnknown is transient — the manager will keep trying
-        // if we don't stop it. Stop and surface the error.
-        locationError = error
+        timeout?.cancel()
+        if coordinate == nil { state = .failed }
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        authorizationStatus = manager.authorizationStatus
-        if manager.authorizationStatus == .authorizedWhenInUse ||
-           manager.authorizationStatus == .authorizedAlways {
-            manager.startUpdatingLocation()
+        switch manager.authorizationStatus {
+        case .denied, .restricted: state = .denied
+        case .authorizedWhenInUse, .authorizedAlways: if state != .idle, state != .found { locate() }
+        default: break
         }
     }
 }
