@@ -1,7 +1,8 @@
 /* RootView.swift
  * Whiteout Weather
  *
- * The pager of resorts with one dock over it. Home and Search slide over the top.
+ * Home is the floor. The open resort zooms out of its own row, Apple's way, and pulling it down zooms it back in.
+ * Search slides over whichever is showing.
  */
 
 import SwiftUI
@@ -9,67 +10,108 @@ import SwiftUI
 struct RootView: View {
     @Bindable var app: AppState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var rows
+    @State private var hasLaunched = false
 
     var body: some View {
         GeometryReader { geo in
             let insets = geo.safeAreaInsets
             ZStack(alignment: .bottom) {
+                HomeView(app: app, insets: insets, rows: rows)
+                if app.screen == .search && app.isHome { search(insets) }
+            }
+            .ignoresSafeArea()
+        }
+        // The open resort is Apple's own zoom out of its row, and pulling it down zooms it back in.
+        .fullScreenCover(isPresented: Binding(get: { hasLaunched && !app.isHome }, set: { if !$0 { app.closeBoard() } })) {
+            board.navigationTransition(.zoom(sourceID: app.pageID ?? "", in: rows))
+        }
+        .sheet(isPresented: $app.showsSettings) { SettingsSheet(settings: app.settings) }
+        .ignoresSafeArea(.keyboard)
+        .foregroundStyle(.white)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+        .onChange(of: app.places.pages.map(\.id)) { app.repairPage() }
+        // The app opens on the page itself, not on a zoom out of the Lodge.
+        .onAppear {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { hasLaunched = true }
+        }
+    }
+
+    private var board: some View {
+        GeometryReader { geo in
+            let insets = geo.safeAreaInsets
+            ZStack(alignment: .bottom) {
                 Theme.board
                 Pager(app: app, insets: insets)
-                Dimmer(app: app)
+                if !app.places.pages.isEmpty {
+                    PageGrabber(app: app)
+                        .padding(.top, insets.top)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                }
+                // Only while it's needed: even clear, it covers the page for VoiceOver's touches.
+                if app.weekIsOpen || app.weekProgress > 0 { Dimmer(app: app) }
                 ResortDock(app: app, insets: insets, screenHeight: geo.size.height + insets.top + insets.bottom)
-                    .accessibilityHidden(app.screen != .board)
-
-                if app.screen == .home {
-                    HomeView(app: app, insets: insets).transition(slide).zIndex(1)
-                }
-                if app.screen == .search {
-                    SearchView(app: app, insets: insets).transition(slide).zIndex(2)
-                }
+                    .background { BoardGestures(app: app) }
+                if app.screen == .search { search(insets) }
             }
             .ignoresSafeArea()
         }
         .ignoresSafeArea(.keyboard)
         .foregroundStyle(.white)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
-        .onChange(of: app.places.pages.map(\.id)) { app.repairPage() }
+        // A pull down to close the week is the week's, not the page's.
+        .interactiveDismissDisabled(app.weekIsOpen || app.screen == .search || app.places.pages.isEmpty)
+        .sheet(isPresented: $app.showsSettings) { SettingsSheet(settings: app.settings) }
+    }
+
+    private func search(_ insets: EdgeInsets) -> some View {
+        SearchView(app: app, insets: insets).transition(slide).zIndex(2)
     }
 
     private var slide: AnyTransition { reduceMotion ? .opacity : .move(edge: .bottom) }
 }
 
+extension View {
+    /* The row a page zooms out of and back into. */
+    func zoomSource(_ id: String, in space: Namespace.ID) -> some View {
+        matchedTransitionSource(id: id, in: space)
+    }
+}
+
 // MARK: - Pager
 
+/* The resorts side by side. Nothing here scrolls: the bar, the Lodge and Search say which one is in the middle.
+ * Only the open one, its neighbors and the one just left are kept alive. */
 private struct Pager: View {
-    @Bindable var app: AppState
+    let app: AppState
     let insets: EdgeInsets
-
-    private var page: Binding<String?> {
-        Binding { app.pageID } set: { new in
-            guard let new, new != app.pageID else { return }
-            app.pageID = new
-            if app.screen == .board { Haptics.select() }
-        }
-    }
+    @State private var hasSettled = false
 
     var body: some View {
-        if app.places.pages.isEmpty {
+        let pages = app.places.pages
+        let open = pages.firstIndex { $0.id == app.pageID } ?? 0
+        if pages.isEmpty {
             NoPlacesView(app: app)
         } else {
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 0) {
-                    ForEach(app.places.pages) { place in
+            GeometryReader { geo in
+                ForEach(Array(pages.enumerated()), id: \.element.id) { i, place in
+                    if i == open || place.id == app.previousPageID || (hasSettled && abs(i - open) == 1) {
                         PlacePage(app: app, place: place, insets: insets)
-                            .containerRelativeFrame([.horizontal, .vertical])
-                            .accessibilityHidden(place.id != app.pageID)
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(Theme.board)
+                            .offset(x: CGFloat((i - open).signum()) * geo.size.width)
+                            // Jumping far, the old page slides off the new one, and pages crossing over stay under both.
+                            .zIndex(place.id == app.previousPageID ? 1 : i == open ? 0 : -1)
+                            .transition(.identity)
+                            .accessibilityHidden(i != open || app.screen != .board)
                     }
                 }
-                .scrollTargetLayout()
             }
-            .scrollTargetBehavior(.paging)
-            .scrollPosition(id: page)
-            .scrollIndicators(.hidden)
-            .accessibilityHidden(app.screen != .board)
+            .clipped()
+            // The first picture on screen doesn't wait for pages nobody has asked for.
+            .task { try? await Task.sleep(for: .milliseconds(600)); hasSettled = true }
         }
     }
 }

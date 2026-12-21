@@ -143,7 +143,7 @@ private struct Panel: View {
                 ForEach(Array(days.enumerated()), id: \.element.id) { i, d in
                     VStack(spacing: 3) {
                         RoundedRectangle(cornerRadius: 3)
-                            .fill(i == 0 ? .white : d.isEstimate ? Theme.estimate : Theme.snow)
+                            .fill(i == 0 ? .white : Theme.snow)
                             .frame(height: max(2, 34 * d.snow.high / top))
                         Text(Units.dayName(d.date, in: forecast, short: true, now: .distantPast).prefix(1))
                             .font(.system(size: 11, weight: .semibold)).foregroundStyle(i == 0 ? .white : Theme.muted)

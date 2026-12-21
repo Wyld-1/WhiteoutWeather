@@ -263,3 +263,89 @@ struct FormatTests {
     }
     @Test func oregonIsThere() { #expect(ResortSearch.matches("oregon").count >= 8) }
 }
+
+struct ProseTests {
+    @Test func headlineKeepsEveryWord() {
+        let a = Prose.split("Snow. The snow could be heavy at times. High near 20.")
+        #expect(a.lead == "Snow. The snow could be heavy at times." && a.rest == "High near 20.")
+        let b = Prose.split("Mostly sunny, with a high near 18.")
+        #expect(b.lead == "Mostly sunny, with a high near 18." && b.rest.isEmpty)
+        #expect(Prose.split("Snow.").lead == "Snow.")
+    }
+
+    @Test func alertHeadersBecomeTitles() {
+        let parts = Prose.sections(ofAlert: "* WHAT...Heavy snow above\n2,500 feet.\n\n* ADDITIONAL DETAILS...Travel could\nbe hard.\n\nIf you must travel, carry\nwater.")
+        #expect(parts == [.init(title: "What", text: "Heavy snow above 2,500 feet."),
+                          .init(title: "Additional details", text: "Travel could be hard."),
+                          .init(title: nil, text: "If you must travel, carry water.")])
+    }
+
+    @Test func plainAlertsStayWhole() {
+        #expect(Prose.sections(ofAlert: "Snow showers...some heavy...are moving in.").first?.title == nil)
+    }
+}
+
+struct WhiteoutTests {
+    private func day(_ offset: Double, snow: SnowRange, estimate: Bool = false, sky: String = "Snow", high: Double = 30) -> ForecastDay {
+        ForecastDay(date: Calendar.current.startOfDay(for: .now).addingTimeInterval(offset * 86400 + 7200), snow: snow, isEstimate: estimate,
+                    isSnowMissing: false, rain: 0, high: high, low: 10, gust: 10, isAfterLifts: false, feelsLike: 12, snowLevel: nil,
+                    condition: sky, isNightOnly: false, periods: [], blocks: [], sunrise: nil, sunset: nil)
+    }
+    private func place(_ name: String, _ days: [ForecastDay]) -> (id: String, name: String, forecast: Forecast) {
+        (name, name, Forecast(latitude: 0, longitude: 0, timeZoneID: TimeZone.current.identifier, fetchedAt: .now, hours: [], days: days, alerts: []))
+    }
+
+    @Test func saysOnlyWhatTheForecastSays() {
+        let all = Highlight.find(in: [place("Alta", [day(0, snow: .none, sky: "Cloudy"), day(1, snow: .init(low: 7, high: 11), estimate: true), day(2, snow: .none, sky: "Sunny", high: 19)])], units: Units())
+        #expect(Set(all.map(\.kind)) == [.storm, .sunAfterSnow])
+        let storm = all.first { $0.kind == .storm }!
+        #expect(storm.dayIndex == 1)
+        // An estimate is never passed off as NOAA's own number.
+        #expect(storm.news.allSatisfy { $0.contains("about 7 to 11 inches") && $0.contains("Alta") })
+    }
+
+    @Test func warningsStayOnTheirOwnDays() {
+        var f = place("Alta", [day(0, snow: .none), day(1, snow: .none), day(2, snow: .none)]).forecast
+        f.alerts = [NWSAlert(id: "1", event: "Winter Storm Warning", severity: .severe, description: "", ends: f.days[1].date.addingTimeInterval(3600))]
+        let now = f.days[0].date
+        #expect(f.days.map { f.alerts(on: $0, at: now).count } == [1, 1, 0])
+    }
+
+    @Test func dryListIsQuiet() {
+        let all = Highlight.find(in: [place("Alta", [day(0, snow: .none, sky: "Cloudy")])], units: Units())
+        #expect(all.map(\.kind) == [.quiet])
+    }
+
+    @Test func doesNotRepeatHimself() {
+        let all = Highlight.find(in: [place("Alta", (0..<5).map { day(Double($0), snow: .init(low: 6, high: 9)) })], units: Units())
+        var said: [String] = []
+        for _ in all { said.append(Highlight.pick(from: all, avoiding: said)!.id) }
+        #expect(Set(said).count == all.count)
+        #expect(Highlight.pick(from: all, avoiding: said)!.id != said.last)
+    }
+
+    @Test func changesTheSubject() {
+        // Snow, then sun, then cold: after snow news he moves on if there's anything else to say.
+        let all = Highlight.find(in: [place("Alta", [day(0, snow: .init(low: 8, high: 12)), day(1, snow: .init(low: 6, high: 9)),
+                                                     day(2, snow: .none, sky: "Sunny", high: 19)])], units: Units())
+        for _ in 0..<20 {
+            let next = Highlight.pick(from: all, avoiding: [all.first { $0.kind == .storm }!.id])!
+            #expect(next.kind != .storm)
+        }
+    }
+
+    @Test func warningsAreSaidPlainly() async {
+        let h = Highlight(kind: .alert, placeID: "a", dayIndex: 0, news: ["Alta has a Winter Storm Warning up."], weight: 1, id: "alert a")
+        for _ in 0..<10 {
+            let line = await WhiteoutVoice.say(h)
+            #expect(WhiteoutVoice.thoughts(.alert).contains { line.hasSuffix($0) }, "\(line)")
+            #expect(line.hasPrefix("Alta"))
+        }
+    }
+
+    @Test func remarksCarryNoFacts() {
+        for kind in Highlight.Kind.allCases { for t in WhiteoutVoice.thoughts(kind) { #expect(WhiteoutVoice.isJustARemark(t), "\(t)") } }
+        #expect(!WhiteoutVoice.isJustARemark("Another 10 coming Friday."))
+        #expect(!WhiteoutVoice.isJustARemark("The wind will pick up."))
+    }
+}

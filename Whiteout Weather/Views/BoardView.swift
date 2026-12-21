@@ -1,8 +1,8 @@
 /* BoardView.swift
  * Whiteout Weather
  *
- * One thing to look at first: the sky and how much snow. Then which day, then what it feels like.
- * NOAA's words and the hourly graphs are folded away until wanted.
+ * One day. NOAA's first sentence and the snow stand alone on black, and the rest of the day is on one sheet below.
+ * The week is the snowbank under it, along the top of the bar.
  */
 
 import SwiftUI
@@ -12,48 +12,101 @@ struct BoardView: View {
     let place: Place
     let forecast: Forecast
     let days: [ForecastDay]
-
-    private var index: Int { min(app.dayIndex, days.count - 1) }
+    let minHeight: CGFloat
 
     var body: some View {
-        let day = days[index]
+        let day = days[min(app.dayIndex, days.count - 1)]
         let u = app.units
         VStack(alignment: .leading, spacing: 0) {
-            if place.error != nil { StaleNotice(forecast: forecast, units: u) }
-
-            Hero(day: day, forecast: forecast, units: u)
-                .padding(.horizontal, Theme.margin)
-            SnowChart(days: days, selected: index, forecast: forecast, units: u) { i in
-                guard i != index else { return }
-                Haptics.select()
-                withAnimation(.snappy(duration: 0.18)) { app.dayIndex = i }
+            VStack(alignment: .leading, spacing: 0) {
+                ResortHeader(app: app, place: place, days: days)
+                if place.error != nil { StaleNotice(forecast: forecast, units: u) }
+                Hero(day: day, forecast: forecast, units: u)
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 4)
-            Conditions(day: day, units: u, hasWindHold: place.hasWindHoldRisk(day))
-                .padding(.horizontal, Theme.margin)
-                .padding(.top, 18)
+            .padding(.horizontal, Theme.margin)
+            .readableWidth()
 
+            VStack(alignment: .leading, spacing: 0) {
+                Conditions(day: day, units: u, scale: TempBar.scale(days), hasWindHold: place.hasWindHoldRisk(day))
+                Rule().padding(.vertical, 16)
+                alerts(day, u)
+                Words(day: day, isMetric: u.isMetric, isBackup: forecast.isBackupWording == true)
+                if !day.blocks.isEmpty {
+                    Rule().padding(.vertical, 20)
+                    Text("Hourly").type(17, .bold).accessibilityAddTraits(.isHeader).padding(.bottom, 4)
+                    HourGraphs(day: day, forecast: forecast, units: u).id(day.date)
+                }
+                Footer(day: day, forecast: forecast, units: u).padding(.top, 22)
+                if day.id == days.first?.id { Source(forecast: forecast).padding(.top, 22) }
+            }
+            .padding(.horizontal, Theme.margin)
+            .padding(.top, 18)
+            .padding(.bottom, 32)
+            .readableWidth()
+            .frame(maxHeight: .infinity, alignment: .top)
+            .background {
+                // Runs on below, so pulling past the end never shows where it stops.
+                UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24, style: .continuous)
+                    .fill(Theme.sheet).padding(.bottom, -800)
+            }
+            .padding(.top, 14)
+        }
+        .frame(minHeight: minHeight, alignment: .top)
+    }
+
+    @ViewBuilder private func alerts(_ day: ForecastDay, _ u: Units) -> some View {
+        let active = forecast.alerts(on: day)
+        if !active.isEmpty || !forecast.didCheckAlerts {
             VStack(spacing: 10) {
                 if !forecast.didCheckAlerts {
                     Label("Couldn't check for new alerts", systemImage: "exclamationmark.triangle")
                         .type(16, .semibold).foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                ForEach(forecast.activeAlerts()) { AlertRow(alert: $0, forecast: forecast, units: u) }
-                Fold(title: "NOAA forecast", symbol: "text.alignleft", isOpen: app.wordsAreOpen) { app.wordsAreOpen.toggle() } content: {
-                    Words(day: day, isMetric: u.isMetric, isBackup: forecast.isBackupWording == true)
-                }
-                Fold(title: "Hour by hour", symbol: "chart.bar.fill", isOpen: app.hoursAreOpen) { app.hoursAreOpen.toggle() } content: {
-                    VStack(spacing: 20) {
-                        HourGraphs(day: day, forecast: forecast, units: u).id(day.date)
-                        Footer(day: day, forecast: forecast, units: u)
-                    }
+                ForEach(active) { AlertPanel(alert: $0, forecast: forecast, units: u) }
+            }
+            .padding(.bottom, 18)
+        }
+    }
+}
+
+private struct Rule: View {
+    var body: some View { Color.white.opacity(0.1).frame(height: 1) }
+}
+
+// MARK: - Whose forecast
+
+/* The resort and its week's total. Touch it and the week comes up, the same as pulling the bar. */
+struct ResortHeader: View {
+    let app: AppState
+    let place: Place
+    let days: [ForecastDay]
+
+    var body: some View {
+        Button { if !days.isEmpty { app.setWeek(open: !app.weekIsOpen) } } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                if place.isCurrent { Image(systemName: "location.fill").font(.system(size: 16, weight: .bold)) }
+                Text(place.isCurrent && !place.name.isEmpty ? place.name : place.title)
+                    .type(22, .bold, .title2).tracking(-0.3)
+                Spacer(minLength: 8)
+                if !days.isEmpty {
+                    Text("\(app.units.total(days)) week").type(16, .medium).foregroundStyle(Theme.muted.opacity(0.8)).layoutPriority(1)
                 }
             }
-            .padding(.horizontal, Theme.margin)
-            .padding(.top, 22)
+            .lineLimit(1).minimumScaleFactor(0.6)
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+            .frame(minHeight: 48)
         }
+        .buttonStyle(PressStyle(look: .row))
+        .accessibilityLabel(spoken)
+        .accessibilityHint(days.isEmpty ? "" : "Raises the week")
+    }
+
+    private var spoken: String {
+        var parts = [place.title]
+        if place.isCurrent, !place.name.isEmpty { parts.append(place.name) }
+        if !days.isEmpty { parts.append("\(app.units.spokenTotal(days)) this week") }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -64,185 +117,140 @@ private struct Hero: View {
     let forecast: Forecast
     let units: Units
 
-    @ScaledMetric(relativeTo: .largeTitle) private var size: CGFloat = 92
+    @ScaledMetric(relativeTo: .largeTitle) private var size: CGFloat = 56
+    @ScaledMetric(relativeTo: .title3) private var iconSize: CGFloat = 24
 
     var body: some View {
         let isToday = forecast.calendar.isDateInToday(day.date)
         let sky = SkySymbol.verdict(day, isToday: isToday)
+        let now = isToday ? forecast.current().map { "\(units.degrees($0.temperature)) now" } : nil
+        let lead = day.periods.first.map { Prose.split($0.text).lead } ?? sky.words
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: sky.symbol).font(.system(size: 28)).symbolRenderingMode(.multicolor)
-                    .accessibilityHidden(true)
-                Text(sky.words).type(24, .bold, .title2)
-                    .lineLimit(1).minimumScaleFactor(0.6)
+            HStack(alignment: .top, spacing: 12) {
+                // Never cut short: a long first sentence gets smaller type instead.
+                Text(lead).type(lead.count > 70 ? 18 : 20, .semibold, .title3)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Image(systemName: sky.symbol).font(.system(size: min(iconSize, 32))).symbolRenderingMode(.multicolor)
                     .accessibilityLabel(day.condition)
-                Spacer(minLength: 8)
-                // The only temperature up here, and it says which one it is.
-                Text(isToday ? forecast.current().map { "\(units.degrees($0.temperature)) now" } ?? "Today"
-                             : Units.dayName(day.date, in: forecast, short: false))
-                    .type(17, .medium).foregroundStyle(Theme.muted)
-                    .lineLimit(1).layoutPriority(1)
             }
-            .frame(minHeight: 40)
 
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text((day.isEstimate && day.snow.high > 0 ? "~" : "") + units.snow(day) + (units.isMetric ? "" : "″"))
-                    .font(.system(size: min(size, 50), weight: .heavy)).tracking(-4)
-                    .contentTransition(.numericText())
-                if units.isMetric { Text("cm").type(28, .bold, .title) }
-                // Rain on the mountain matters as much as snow, so it shows up whenever there is any.
-                if day.rain >= 0.05 {
-                    Spacer(minLength: 8)
-                    Label(units.rain(day.rain), systemImage: "drop.fill").type(18, .semibold).foregroundStyle(Theme.snow)
+                // No snow coming: a big blue 0 says nothing. The day's high takes its place, in white.
+                let isDry = day.snow.high <= 0
+                Group {
+                    if isDry {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(units.degrees(day.high)).font(.system(size: min(size, 66), weight: .heavy)).tracking(-3)
+                                .foregroundStyle(.white)
+                            Text("high, no new snow").type(17, .medium).foregroundStyle(Theme.muted)
+                        }
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text(units.snow(day) + (units.isMetric ? "" : "″"))
+                                .font(.system(size: min(size, 66), weight: .heavy)).tracking(-3)
+                            if units.isMetric { Text("cm").type(26, .bold, .title) }
+                        }
+                    }
                 }
+                .settles(on: "\(day.id)\(units.snow(day))\(units.degrees(day.high))")
+                // Rain on the mountain matters as much as snow, so it shows up whenever there is any.
+                Spacer(minLength: 8)
+                if day.rain >= 0.05 {
+                    Label(units.rain(day.rain), systemImage: "drop.fill").type(18, .semibold).foregroundStyle(.white)
+                        .padding(.trailing, 8)
+                }
+                // The only temperature up here, and it says which one it is.
+                if let now { Text(now).type(17, .medium).foregroundStyle(Theme.muted) }
             }
+            .foregroundStyle(Theme.snow)
             .lineLimit(1).minimumScaleFactor(0.5)
-            .frame(height: min(size, 60) * 1.04)
+            .padding(.top, 2)
             .accessibilityElement()
-            .accessibilityLabel(units.spoken(day) + (day.isEstimate ? ", estimate" : "") + (day.rain >= 0.05 ? ", \(units.rain(day.rain)) of rain" : ""))
+            .accessibilityLabel((day.snow.high <= 0 ? "High \(units.degrees(day.high)), no new snow" : units.spoken(day)) + (day.rain >= 0.05 ? ", \(units.rain(day.rain)) of rain" : "") + (now.map { ", \($0)" } ?? ""))
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .accessibilityElement(children: .combine)
     }
 }
 
-// MARK: - Seven days
-
-/* Each bar is one color: a solid body for the low end, a thin stem up to the high end.
- * The chosen day is the white one. The rest stay back. */
-private struct SnowChart: View {
-    let days: [ForecastDay]
-    let selected: Int
-    let forecast: Forecast
-    let units: Units
-    let pick: (Int) -> Void
-
-    private let barHeight: CGFloat = 138
-
-    var body: some View {
-        // A quiet week keeps small bars instead of blowing one inch up to full height.
-        let top = max(8, days.map(\.snow.high).max() ?? 0)
-        HStack(alignment: .bottom, spacing: 0) {
-            ForEach(Array(days.enumerated()), id: \.element.id) { i, day in
-                let on = i == selected
-                let color = on ? Color.white : day.isEstimate ? Theme.estimate : Theme.snowBar
-                Button { pick(i) } label: {
-                    VStack(spacing: 0) {
-                        Spacer(minLength: 0)
-                        Text(units.snow(day)).type(15, on ? .bold : .medium).tracking(-0.3)
-                            .foregroundStyle(on ? .white : Theme.muted)
-                            .lineLimit(1).minimumScaleFactor(0.65)
-                            .padding(.bottom, 5)
-                        UnevenRoundedRectangle(topLeadingRadius: 1.5, topTrailingRadius: 1.5)
-                            .fill(color)
-                            .frame(width: 3, height: barHeight * (day.snow.high - day.snow.low) / top)
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(color)
-                            .frame(width: 30, height: max(4, barHeight * day.snow.low / top))
-                        Text(Units.dayName(day.date, in: forecast, short: true)).type(15, on ? .bold : .medium)
-                            .foregroundStyle(on ? .white : Theme.muted)
-                            .lineLimit(1).minimumScaleFactor(0.7)
-                            .frame(height: 22).padding(.top, 6)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: barHeight + 54)
-                }
-                .buttonStyle(PressStyle())
-                .accessibilityLabel("\(Units.dayName(day.date, in: forecast, short: false)), \(units.spoken(day))\(day.isEstimate ? ", estimate" : "")")
-                .accessibilityAddTraits(on ? .isSelected : [])
-            }
-        }
-        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-    }
-}
-
 // MARK: - Conditions
 
-/* Every number sits on its own word, so no temperature has to be guessed at. */
+/* The day's low to high on the week's scale, and how it feels. Gusts get the right edge, and turn red for a wind hold. */
 private struct Conditions: View {
     let day: ForecastDay
     let units: Units
+    let scale: ClosedRange<Double>
     let hasWindHold: Bool
 
     var body: some View {
         let u = units
-        HStack(alignment: .top, spacing: 10) {
-            fact("high") { Text(u.degrees(day.high)) }.accessibilityLabel("High \(u.degrees(day.high))")
-            fact("low") { Text(u.degrees(day.low)) }.accessibilityLabel("Low \(u.degrees(day.low))")
-            fact("feels like") { Text(u.degrees(day.feelsLike)) }.accessibilityLabel("Feels like \(u.degrees(day.feelsLike))")
-            fact("gusts") {
-                // Strong enough to stop lifts, the number warms up. That is all it does.
-                Text(u.speed(day.gust)).foregroundStyle(hasWindHold ? Theme.warning : .white)
-                    + Text(" " + u.speedUnit).font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.muted)
+        let gustColor = hasWindHold ? Theme.warning : .white
+        HStack(alignment: .center, spacing: 18) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 10) {
+                    Text(u.degrees(day.low)).settles(on: u.degrees(day.low))
+                    TempBar(low: day.low, high: day.high, scale: scale)
+                    Text(u.degrees(day.high)).settles(on: u.degrees(day.high), alignment: .trailing)
+                }
+                .font(.system(size: 24, weight: .semibold))
+                Text("feels like \(u.degrees(day.feelsLike))").type(15).foregroundStyle(Theme.muted)
+                    .settles(on: u.degrees(day.feelsLike))
             }
+            .accessibilityElement()
+            .accessibilityLabel("Low \(u.degrees(day.low)), high \(u.degrees(day.high)), feels like \(u.degrees(day.feelsLike))")
+            .layoutPriority(1)
+
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: "wind").font(.system(size: 18, weight: .semibold))
+                    Text(u.speed(day.gust)).font(.system(size: 24, weight: .semibold)).settles(on: u.speed(day.gust), alignment: .trailing)
+                }
+                Text("\(u.speedUnit) gusts").type(15)
+            }
+            .foregroundStyle(gustColor)
+            .frame(minWidth: 96, alignment: .trailing)
+            .accessibilityElement()
             .accessibilityLabel("Gusts \(u.speed(day.gust)) \(u.speedUnit)\(hasWindHold ? ", wind hold risk" : "")")
         }
+        .lineLimit(1).minimumScaleFactor(0.7)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
-
-    private func fact(_ caption: String, _ value: () -> Text) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            value().font(.system(size: 24, weight: .semibold))
-            Text(caption).type(15).foregroundStyle(Theme.muted)
-        }
-        .lineLimit(1).minimumScaleFactor(0.7)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement()
-    }
 }
 
-// MARK: - Folding menus
-
-/* Open or shut is remembered, and is the same on every day and every resort. */
-private struct Fold<Content: View>: View {
-    let title: String
-    let symbol: String
-    let isOpen: Bool
-    let toggle: () -> Void
-    @ViewBuilder let content: Content
+/* Where the forecast comes from, said once, at the end of Today. */
+private struct Source: View {
+    let forecast: Forecast
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                Haptics.expand()
-                withAnimation(Motion.unroll, toggle)
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: symbol).font(.system(size: 18, weight: .semibold)).foregroundStyle(Theme.muted).frame(width: 26)
-                    Text(title).type(17, .semibold)
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.down").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.muted)
-                        .rotationEffect(.degrees(isOpen ? 180 : 0))
-                }
-                .padding(.horizontal, 14)
-                .frame(minHeight: 54)
-            }
-            .buttonStyle(PressStyle())
-            .accessibilityValue(isOpen ? "Open" : "Closed")
-
-            if isOpen {
-                content.padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 18)
-                    .transition(.opacity)
-            }
-        }
-        .background(Theme.raised)
-        .clipShape(.rect(cornerRadius: 16))
+        let estimated = forecast.days.contains(where: \.isEstimate)
+        Text("Forecast from NOAA's National Weather Service." + (estimated ? " Snow for days NOAA hasn't written up yet is worked out from its hourly amounts." : ""))
+            .type(13, .regular, .footnote).foregroundStyle(Theme.faint)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
-/* Day and night, word for word. */
+// MARK: - NOAA's words
+
+/* Day and night, word for word. The day's first sentence is already the headline, so this goes on from there. */
 private struct Words: View {
     let day: ForecastDay
     let isMetric: Bool
     let isBackup: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            ForEach(day.periods) { p in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(p.name).type(17, .bold).accessibilityAddTraits(.isHeader)
-                    Text(p.text).type(18).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 16) {
+            ForEach(Array(day.periods.enumerated()), id: \.element.id) { i, p in
+                let text = i == 0 ? Prose.split(p.text).rest : p.text
+                if !text.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if i > 0 { Text(p.name).type(16, .semibold).foregroundStyle(Theme.muted).accessibilityAddTraits(.isHeader) }
+                        Text(marked(text)).type(18).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
                 }
             }
             if day.periods.isEmpty { Text("NOAA hasn't written this day yet.").type(18).foregroundStyle(Theme.muted) }
@@ -255,6 +263,17 @@ private struct Words: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /* The snow amount is the part people look for. Backup amounts aren't trusted, so they aren't lit. */
+    private func marked(_ text: String) -> AttributedString {
+        var a = AttributedString(text)
+        guard !isBackup, text.contains("snow"),
+              let found = text.firstMatch(of: /(\d+ to \d+|around (an|one|\d+)|less than (a half|half an|one|an)) inch(es)?/),
+              let range = a.range(of: String(found.0)) else { return a }
+        a[range].foregroundColor = Theme.snow
+        a[range].inlinePresentationIntent = .stronglyEmphasized
+        return a
     }
 }
 
@@ -326,7 +345,7 @@ private struct HourGraphs: View {
         HStack(alignment: .firstTextBaseline) {
             Text(name).type(15, .medium).foregroundStyle(Theme.muted)
             Spacer()
-            Text(value).type(18, .bold).contentTransition(.numericText())
+            Text(value).type(18, .bold).settles(on: value, alignment: .trailing)
         }
         .frame(height: titleHeight)
     }
@@ -401,60 +420,60 @@ private struct Footer: View {
 
 // MARK: - Alerts
 
-/* Opens in place, downward, like NOAA's words do. */
-private struct AlertRow: View {
+/* Its own red panel on the sheet. Open, all of NOAA's warning is inside the red and nothing else is. */
+private struct AlertPanel: View {
     let alert: NWSAlert
     let forecast: Forecast
     let units: Units
     @State private var isOpen = false
 
     var body: some View {
-        let look = alert.display
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 Haptics.expand()
                 withAnimation(Motion.unroll) { isOpen.toggle() }
             } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: look.symbol).font(.system(size: 18)).foregroundStyle(look.color).frame(width: 26)
+                HStack(spacing: 10) {
+                    Image(systemName: alert.display.symbol).font(.system(size: 17)).frame(width: 24)
                         .accessibilityHidden(true)
                     Text(alert.event).type(17, .semibold).multilineTextAlignment(.leading)
                     Spacer(minLength: 0)
-                    Image(systemName: "chevron.down").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.muted)
+                    Image(systemName: "chevron.down").font(.system(size: 14, weight: .bold)).opacity(0.8)
                         .rotationEffect(.degrees(isOpen ? 180 : 0))
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .frame(minHeight: 54)
+                .frame(minHeight: 52)
             }
             .buttonStyle(PressStyle())
+            .accessibilityValue(isOpen ? "Open" : "Closed")
             .accessibilityHint(isOpen ? "Folds the alert away" : "Shows when it ends and the full alert")
 
             if isOpen {
-                if let ends = alert.ends {
-                    Label("Until \(when(ends))", systemImage: "clock").type(17, .semibold)
-                        .padding(.horizontal, 14).padding(.bottom, 10)
-                        .transition(.opacity)
+                VStack(alignment: .leading, spacing: 14) {
+                    if let ends = alert.ends {
+                        Label("Until \(when(ends))", systemImage: "clock").type(17, .semibold)
+                    }
+                    ForEach(Array(Prose.sections(ofAlert: alert.description).enumerated()), id: \.offset) { _, part in
+                        VStack(alignment: .leading, spacing: 2) {
+                            if let title = part.title { Text(title).type(17, .bold).accessibilityAddTraits(.isHeader) }
+                            if !part.text.isEmpty {
+                                Text(part.text).type(17).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
                 }
-                Text(body(of: alert)).type(17).lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14).padding(.bottom, 16).padding(.top, 2)
-                    .transition(.opacity)
+                .padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 18)
+                .transition(.opacity)
             }
         }
-        .background(Theme.raised)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.alert)
         .clipShape(.rect(cornerRadius: 16))
     }
 
     private func when(_ d: Date) -> String {
         "\(Units.dayName(d, in: forecast, short: false)) \(units.clock(d, forecast.timeZone))"
-    }
-
-    /* NOAA hard-wraps alert text at 66 columns. Rejoin the lines, keep the paragraphs. */
-    private func body(of a: NWSAlert) -> String {
-        a.description.components(separatedBy: "\n\n")
-            .map { $0.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "* ", with: "") }
-            .joined(separator: "\n\n")
     }
 }
 

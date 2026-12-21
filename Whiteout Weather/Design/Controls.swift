@@ -6,16 +6,32 @@
 
 import SwiftUI
 
-/* Every button in the app presses the same way. */
+/* Every button lights up when touched and stays the same size. */
 struct PressStyle: ButtonStyle {
-    var isDragging = false          // a pull that started on a button is not a press
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    enum Look {
+        case solid      // has its own colored surface, which brightens
+        case white      // can't get brighter, so it picks up a tint of cyan
+        case row        // bare words, so a soft light comes up behind them
+        case listRow    // a whole list row, lit edge to edge like the row the list lifts to move
+    }
+    var look: Look = .solid
+
     func makeBody(configuration: Configuration) -> some View {
+        let on = configuration.isPressed
         configuration.label
             .contentShape(.rect)
-            .opacity(configuration.isPressed && !isDragging ? 0.6 : 1)
-            .scaleEffect(configuration.isPressed && !isDragging && !reduceMotion ? 0.97 : 1)
-            .animation(.easeOut(duration: configuration.isPressed ? 0.05 : 0.2), value: configuration.isPressed)
+            .saturation(on && look == .solid ? 1.3 : 1)
+            .brightness(on && look == .solid ? 0.14 : 0)
+            .colorMultiply(on && look == .white ? Color(hex: 0xA9E6F8) : .white)
+            .background {
+                if look == .row {
+                    RoundedRectangle(cornerRadius: 16).fill(Theme.snow.opacity(on ? 0.16 : 0)).padding(.horizontal, -10)
+                } else if look == .listRow {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Theme.control.opacity(on ? 1 : 0)).padding(.horizontal, -Theme.margin)
+                }
+            }
+            // On at once, off slowly enough that a quick tap is still seen.
+            .animation(on ? nil : .easeOut(duration: 0.3), value: on)
     }
 }
 
@@ -52,7 +68,7 @@ struct WideButton: View {
                 .frame(maxWidth: .infinity, minHeight: 60)
                 .background(isPrimary ? .white : Theme.control, in: .rect(cornerRadius: 18))
         }
-        .buttonStyle(PressStyle())
+        .buttonStyle(PressStyle(look: isPrimary ? .white : .solid))
     }
 }
 
@@ -79,13 +95,13 @@ struct ChoiceRow<Value: Hashable>: View {
                             .frame(maxWidth: .infinity, minHeight: 48, maxHeight: .infinity)
                             .background(on ? .white : .clear, in: .rect(cornerRadius: 12))
                     }
-                    .buttonStyle(PressStyle())
+                    .buttonStyle(PressStyle(look: on ? .white : .row))
                     .accessibilityAddTraits(on ? .isSelected : [])
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
             .padding(4)
-            .background(Theme.raised, in: .rect(cornerRadius: 16))
+            .background(Theme.board, in: .rect(cornerRadius: 16))
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)

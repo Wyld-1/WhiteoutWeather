@@ -6,6 +6,7 @@
 
 internal import CoreLocation
 import Observation
+import SwiftUI
 import WidgetKit
 
 struct SavedLocation: Identifiable, Codable, Equatable {
@@ -127,6 +128,17 @@ final class PlaceStore {
         saved.swapAt(i, i + step)
         records.swapAt(i, i + step)
         persist()
+    }
+
+    func move(from source: IndexSet, to destination: Int) {
+        saved.move(fromOffsets: source, toOffset: destination)
+        records.move(fromOffsets: source, toOffset: destination)
+        persist()
+    }
+
+    func moveToTop(_ place: Place) {
+        guard let i = saved.firstIndex(where: { $0 === place }) else { return }
+        move(from: [i], to: 0)
     }
 
     private func persist() {

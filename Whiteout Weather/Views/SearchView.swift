@@ -1,8 +1,8 @@
 /* SearchView.swift
  * Whiteout Weather
  *
- * Resorts are listed before anything is typed, so most people never need the keyboard,
- * and it only appears once the screen has finished moving.
+ * Opening it is asking to type, so the keyboard comes up as soon as the screen has finished moving.
+ * The resorts are listed underneath for anyone who'd rather tap.
  */
 
 import SwiftUI
@@ -44,6 +44,10 @@ struct SearchView: View {
         .background(Theme.board)
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { app.closeSearch() }
+        .task {
+            try? await Task.sleep(for: .milliseconds(320))
+            isTyping = true
+        }
         .onAppear {
             if let c = app.places.location.coordinate { nearby = ResortSearch.nearest(to: c) }
         }
@@ -199,7 +203,7 @@ final class TownSearch: NSObject, @MainActor MKLocalSearchCompleterDelegate {
             if completer == nil {
                 let c = MKLocalSearchCompleter()
                 c.resultTypes = .address
-                if #available(iOS 18.0, *) { c.addressFilter = MKAddressFilter(including: [.locality, .subLocality]) }
+                c.addressFilter = MKAddressFilter(including: [.locality, .subLocality])
                 c.region = MKCoordinateRegion(center: .init(latitude: 39.5, longitude: -98.35),
                                               span: .init(latitudeDelta: 60, longitudeDelta: 80))
                 c.delegate = self

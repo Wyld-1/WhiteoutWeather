@@ -1,7 +1,7 @@
 /* HomeView.swift
  * Whiteout Weather
  *
- * Every resort and its week, with search on top. Editing and units live at the bottom.
+ * Every resort and its week, each in its own spot. Whiteout keeps watch from the corner.
  */
 
 import SwiftUI
@@ -9,75 +9,128 @@ import SwiftUI
 struct HomeView: View {
     let app: AppState
     let insets: EdgeInsets
+    let rows: Namespace.ID
 
-    @State private var isEditing = false
+    @State private var talk = WhiteoutTalk()
     @State private var removed: (Place, SavedLocation, Int)?
 
     var body: some View {
-        @Bindable var settings = app.settings
         let pages = app.places.pages
         // One scale for every row, so bar heights compare between resorts.
-        let top = max(8, pages.flatMap { $0.forecast?.upcoming() ?? [] }.map(\.snow.high).max() ?? 0)
+        let top = HomeRow.top(pages)
 
         VStack(spacing: 0) {
             HStack {
-                Text("Next 7 days").type(30, .heavy, .title).accessibilityAddTraits(.isHeader)
+                Text("Whiteout").type(27, .heavy, .title).tracking(-0.5)
+                    .lineLimit(1).minimumScaleFactor(0.6).accessibilityAddTraits(.isHeader)
                 Spacer()
-                if !pages.isEmpty {
-                    IconButton(symbol: "xmark", label: "Back to \(app.places.place(app.pageID)?.title ?? "resort")") { app.show(.board) }
+                IconButton(symbol: "gearshape.fill", label: "Settings") {
+                    Haptics.tap()
+                    app.showsSettings = true
                 }
             }
             .padding(.horizontal, Theme.margin)
             .padding(.bottom, 12)
             .readableWidth()
+            .accessibilityHidden(app.screen != .home)
 
-            ScrollView {
-                VStack(spacing: 0) {
-                    SearchFieldButton { app.openSearch() }.padding(.bottom, 8)
+            ScrollViewReader { scroller in
+            // A real list, for the swipes and the long-press drag people already know.
+            List {
+                SearchFieldButton { app.openSearch() }.padding(.bottom, 8)
+                    .accessibilityHidden(app.screen != .home)
+                    .homeListRow()
 
-                    if app.places.location.state == .denied { LocationOffRow() }
-                    ForEach(pages) { place in
-                        HomeRow(place: place, top: top, units: app.units, isEditing: isEditing && !place.isCurrent,
-                                isFirst: place === app.places.saved.first, isLast: place === app.places.saved.last,
-                                open: { app.open(place) },
-                                move: { step in
-                                    Haptics.select()
-                                    withAnimation(.snappy) { app.places.move(place, by: step) }
-                                },
-                                remove: {
-                                    Haptics.remove()
-                                    withAnimation(.snappy) { removed = app.places.remove(place) }
-                                })
-                    }
-
-                    if !app.places.saved.isEmpty {
-                        WideButton(title: isEditing ? "Done" : "Edit list", isPrimary: isEditing) {
-                            Haptics.tap()
-                            withAnimation(.snappy) { isEditing.toggle() }
-                        }
-                        .padding(.top, 20)
-                    }
-
-                    VStack(spacing: 20) {
-                        ChoiceRow(title: "Units", options: [("°F, inches", UnitSystem.us), ("°C, cm", .metric)],
-                                  selection: $settings.unitSystem)
-                        ChoiceRow(title: "Time", options: [("12-hour", TimeFormat.twelve), ("24-hour", .twentyFour)],
-                                  selection: $settings.timeFormat)
-                    }
-                    .padding(.top, 28)
+                if app.places.location.state == .denied {
+                    LocationOffRow().accessibilityHidden(app.screen != .home).homeListRow()
                 }
-                .padding(.horizontal, Theme.margin)
-                .readableWidth()
-                .padding(.bottom, insets.bottom + 100)
+                ForEach(pages) { place in
+                    let isSaved = !place.isCurrent
+                    HomeRow(place: place, top: top, units: app.units) { app.open(place) }
+                        .zoomSource(place.id, in: rows)
+                        .accessibilityHidden(app.screen != .home)   // on the row: a list doesn't pass it down
+                        .accessibilityActions {
+                            if isSaved, place !== app.places.saved.first { Button("Move up") { move(place, by: -1) } }
+                            if isSaved, place !== app.places.saved.last { Button("Move down") { move(place, by: 1) } }
+                        }
+                        .homeListRow()
+                        .id(place.id)
+                        .moveDisabled(!isSaved)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            if isSaved {
+                                Button(role: .destructive) { remove(place) } label: { Label("Delete", systemImage: "trash") }
+                            }
+                        }
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            if isSaved, place !== app.places.saved.first {
+                                Button { toTop(place) } label: { Label("To top", systemImage: "arrow.up.to.line") }
+                                    .tint(Theme.snowBar)
+                            }
+                        }
+                }
+                .onMove { from, to in
+                    // My Location isn't saved, so it stays first and everything below it is counted from 1.
+                    let skip = pages.count - app.places.saved.count
+                    Haptics.select()
+                    app.places.move(from: IndexSet(from.map { $0 - skip }), to: max(0, to - skip))
+                }
+                .listRowSeparator(.hidden)      // iPad still drew them on the rows, past the reading width
+                // Room to scroll the last resort clear of Whiteout.
+                Color.clear.frame(height: PeekingDog.height).homeListRow().accessibilityHidden(true)
             }
+            .listStyle(.plain)
+            // On the list itself too: its cells are UIKit's, and don't always take it from the rows.
+            .accessibilityHidden(app.screen != .home)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 1)
             .scrollIndicators(.hidden)
+            // Keeps the open resort's row in view, so there is always a spot to fold into.
+            .onChange(of: app.pageID, initial: true) {
+                if !app.isHome, let id = app.pageID { scroller.scrollTo(id) }
+            }
+            .refreshable {
+                async let shown: Void? = try? Task.sleep(for: .milliseconds(700))
+                await app.places.refreshAll(startingWith: app.pageID, force: true)
+                _ = await shown
+                Haptics.success()
+            }
+            }
         }
         .padding(.top, insets.top + 8)
         .background(Theme.board)
+        .overlay(alignment: .bottomLeading) { PeekingDog(isUp: app.isHome) { talk.ask(about: app.places.saved, units: app.units) }
+                .accessibilityHidden(app.screen != .home)
+        }
+        .overlay(alignment: .bottomLeading) {
+            SpeechBubble(phase: talk.phase) { h in
+                talk.hush()
+                guard let place = app.places.place(h.placeID) else { return }
+                app.dayIndex = h.dayIndex
+                app.open(place)
+            }
+            .frame(maxWidth: 340, alignment: .leading)
+            .padding(.leading, 18).padding(.trailing, 24)
+            .padding(.bottom, PeekingDog.height + 12)
+            .accessibilityHidden(app.screen != .home)
+        }
         .overlay(alignment: .bottom) { undo }
-        .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { if !pages.isEmpty { app.show(.board) } }
-        .onChange(of: app.places.saved.isEmpty) { if app.places.saved.isEmpty { isEditing = false } }
+        .onChange(of: app.screen) { if app.screen == .home { WhiteoutVoice.warmUp() } else { talk.hush() } }
+    }
+
+    private func move(_ place: Place, by step: Int) {
+        Haptics.select()
+        withAnimation(.snappy) { app.places.move(place, by: step) }
+    }
+
+    private func toTop(_ place: Place) {
+        Haptics.select()
+        withAnimation(.snappy) { app.places.moveToTop(place) }
+    }
+
+    private func remove(_ place: Place) {
+        Haptics.remove()
+        withAnimation(.snappy) { removed = app.places.remove(place) }
     }
 
     @ViewBuilder private var undo: some View {
@@ -93,7 +146,7 @@ struct HomeView: View {
                         .padding(.horizontal, 22).frame(minHeight: 48)
                         .background(.white, in: .rect(cornerRadius: 14))
                 }
-                .buttonStyle(PressStyle())
+                .buttonStyle(PressStyle(look: .white))
             }
             .padding(.leading, 18).padding(8)
             .background(Theme.control, in: .rect(cornerRadius: 20))
@@ -113,74 +166,125 @@ struct HomeView: View {
     }
 }
 
+// MARK: - Whiteout
+
+/* He rises out of the corner when the Lodge opens, and the list scrolls behind him. Pet him and he hops, then talks.
+ * He sits `sunk` points below the screen's edge, more than he hops, so his cut-off bottom never shows. */
+private struct PeekingDog: View {
+    let isUp: Bool
+    let pet: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHopping = false
+
+    static let height: CGFloat = 146
+    private let sunk: CGFloat = 44
+
+    var body: some View {
+        let size = Self.height + sunk
+        Image("Whiteout").resizable().scaledToFit()
+            .frame(width: size, height: size)
+            .contentShape(Rectangle().inset(by: 24))
+            .onTapGesture {
+                guard !isHopping else { return }
+                Haptics.success()
+                pet()
+                withAnimation(.spring(duration: 0.28, bounce: 0.2)) { isHopping = true }
+                Task {
+                    try? await Task.sleep(for: .milliseconds(260))
+                    withAnimation(.spring(duration: 0.5, bounce: 0.4)) { isHopping = false }
+                }
+            }
+            .offset(y: sunk + (isHopping ? -32 : isUp || reduceMotion ? 0 : size))
+            .animation(.spring(duration: 0.6, bounce: 0.25).delay(isUp ? 0.18 : 0), value: isUp)
+            .accessibilityElement()
+            .accessibilityLabel("Whiteout, the lodge dog")
+            .accessibilityHint("Tells you something about your resorts")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(.default, pet)
+    }
+}
+
+struct SettingsSheet: View {
+    @Bindable var settings: AppSettings
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                HStack {
+                    Text("Settings").type(26, .heavy, .title).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    IconButton(symbol: "checkmark", label: "Done") { Haptics.tap(); dismiss() }
+                }
+                ChoiceRow(title: "Units", options: [("°F, inches", UnitSystem.us), ("°C, cm", .metric)],
+                          selection: $settings.unitSystem)
+                ChoiceRow(title: "Time", options: [("12-hour", TimeFormat.twelve), ("24-hour", .twentyFour)],
+                          selection: $settings.timeFormat)
+            }
+            .padding(Theme.margin)
+            .padding(.top, 8)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .foregroundStyle(.white)
+        .presentationDetents([.height(340), .large])
+        .presentationBackground(Theme.raised)
+        .preferredColorScheme(.dark)
+    }
+}
+
 // MARK: - Rows
 
-private struct HomeRow: View {
+struct HomeRow: View {
     let place: Place
     let top: Double
     let units: Units
-    let isEditing: Bool
-    let isFirst: Bool
-    let isLast: Bool
     let open: () -> Void
-    let move: (Int) -> Void
-    let remove: () -> Void
 
     var body: some View {
-        Group {
-            if isEditing { editor } else { Button(action: open) { summary }.buttonStyle(PressStyle()) }
-        }
-        .padding(.vertical, 10)
-        .frame(minHeight: 104)
-        .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
+        Button(action: open) { summary.padding(.vertical, 9).frame(minHeight: 84) }
+            .buttonStyle(PressStyle(look: .listRow))
+            .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
     }
 
-    private var editor: some View {
-        HStack(spacing: 8) {
-            Text(place.title).type(19, .bold).lineLimit(2).minimumScaleFactor(0.8)
-            Spacer(minLength: 0)
-            IconButton(symbol: "chevron.up", label: "Move \(place.name) up", width: 52) { move(-1) }
-                .disabled(isFirst).opacity(isFirst ? 0.3 : 1)
-            IconButton(symbol: "chevron.down", label: "Move \(place.name) down", width: 52) { move(1) }
-                .disabled(isLast).opacity(isLast ? 0.3 : 1)
-            IconButton(symbol: "trash", label: "Remove \(place.name)", width: 52, action: remove)
-                .foregroundStyle(Theme.warning)
-        }
+    /* Every row's bars share one scale, the snowiest day of any resort. */
+    static func top(_ pages: [Place]) -> Double {
+        max(8, pages.flatMap { $0.forecast?.upcoming() ?? [] }.map(\.snow.high).max() ?? 0)
     }
 
-    private var summary: some View {
+    var summary: some View {
         let days = place.forecast?.upcoming() ?? []
         return HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     if place.isCurrent { Image(systemName: "location.fill").font(.system(size: 13)) }
-                    Text(place.title)
+                    Text(place.isCurrent && !place.name.isEmpty ? place.name : place.title)
+                    Text(detail).fontWeight(.regular)
                 }
                 .type(18, .semibold).foregroundStyle(Theme.muted)
-                Text(days.isEmpty ? "–" : units.total(days))
-                    .type(32, .heavy, .title).tracking(-1)
-                Text(detail).type(16).foregroundStyle(Theme.muted)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(days.isEmpty ? "–" : units.total(days)).type(32, .heavy, .title).tracking(-1)
+                    if !days.isEmpty { Text("week").type(15).foregroundStyle(Theme.muted) }
+                }
             }
             .lineLimit(1).minimumScaleFactor(0.7)
             Spacer(minLength: 0)
             HStack(alignment: .bottom, spacing: 3) {
                 ForEach(days) { d in
                     RoundedRectangle(cornerRadius: 3)
-                        .fill(d.isEstimate ? Theme.estimate : Theme.snow)
-                        .frame(width: 11, height: max(3, 60 * d.snow.high / top))
+                        .fill(Theme.snow)
+                        .frame(width: 11, height: max(3, 56 * d.snow.high / top))
                 }
             }
-            .frame(width: 95, height: 60, alignment: .bottomLeading)
+            .frame(width: 95, height: 56, alignment: .bottomLeading)
         }
-        .frame(maxWidth: .infinity, minHeight: 84)
+        .frame(maxWidth: .infinity, minHeight: 64)
         .accessibilityElement()
         .accessibilityLabel(spoken(days))
     }
 
     private var detail: String {
         if let f = place.forecast, !f.upcoming().isEmpty {
-            let now = f.current().map { "\(units.degrees($0.temperature)) now" } ?? ""
-            return place.isCurrent && !place.name.isEmpty ? "\(place.name), \(now)" : now
+            return f.current().map { units.degrees($0.temperature) } ?? ""
         }
         return place.error?.title ?? "Loading"
     }
@@ -228,5 +332,16 @@ struct SearchFieldButton: View {
             .background(Theme.raised, in: .rect(cornerRadius: 16))
         }
         .buttonStyle(PressStyle())
+    }
+}
+
+private extension View {
+    /* Rows sit on black, edge to edge within the reading width, with their own dividing line. */
+    func homeListRow() -> some View {
+        self.readableWidth()
+            .listRowInsets(EdgeInsets(top: 0, leading: Theme.margin, bottom: 0, trailing: Theme.margin))
+            .listRowSeparator(.hidden)
+            .listRowSeparatorTint(.clear)       // iPad still drew them, past the reading width
+            .listRowBackground(Theme.board)
     }
 }

@@ -15,14 +15,26 @@ final class AppState {
 
     var screen: Screen = .board
     var weekIsOpen = false
-    // The two menus. Remembered between launches, and the same for every day and resort.
-    var wordsAreOpen = UserDefaults.standard.bool(forKey: "wordsAreOpen") { didSet { UserDefaults.standard.set(wordsAreOpen, forKey: "wordsAreOpen") } }
-    var hoursAreOpen = UserDefaults.standard.bool(forKey: "hoursAreOpen") { didSet { UserDefaults.standard.set(hoursAreOpen, forKey: "hoursAreOpen") } }
-    var weekPull: CGFloat = 0       // a finger on the dock, as a share of the week's height
+    var weekPull: CGFloat = 0       // a finger on the bar, as a share of the week's height
+    var showsSettings = false
+    // Measured by the bar, read by the gestures.
+    @ObservationIgnored var barHeight: CGFloat = 0
+    @ObservationIgnored var driftHeight: CGFloat = 0
+    @ObservationIgnored var weekHeight: CGFloat = 300
+    @ObservationIgnored var weekScrolls = false
     var dayIndex = 0
-    var pageID: String? { didSet { if let pageID { UserDefaults.standard.set(pageID, forKey: "lastPage") } } }
+    var pageID: String? {
+        didSet {
+            if pageID != oldValue { previousPageID = oldValue }
+            if let pageID { UserDefaults.standard.set(pageID, forKey: "lastPage") }
+        }
+    }
+    private(set) var previousPageID: String?
 
-    @ObservationIgnored private var searchCameFrom: Screen = .board
+    private var searchCameFrom: Screen = .board
+
+    /* Home is showing, even if Search is over it. */
+    var isHome: Bool { screen == .home || (screen == .search && searchCameFrom == .home) }
 
     init() {
         let last = UserDefaults.standard.string(forKey: "lastPage")
@@ -45,7 +57,8 @@ final class AppState {
 
     func open(_ place: Place) {
         pageID = place.id
-        show(.board)
+        // One beat for the pager to turn while it is hidden, so the right resort grows out of the row.
+        Task { show(.board) }
     }
 
     /* 0 folded, 1 open. Everything that moves with the dock follows this. */
@@ -60,6 +73,50 @@ final class AppState {
     func closeWeek(haptic: Bool = true) {
         guard weekIsOpen else { return }
         if haptic { setWeek(open: false) } else { withAnimation(Motion.unroll) { weekIsOpen = false } }
+    }
+
+    var hasWeek: Bool { !(places.place(pageID)?.forecast?.upcoming().isEmpty ?? true) }
+
+    func dragWeek(up: CGFloat) {
+        let share = up / max(1, weekHeight)
+        weekPull = weekIsOpen ? max(-1, share) : max(0, share)
+    }
+
+    /* Goes by where the finger was headed, so a short flick carries all the way and a slow nudge doesn't.
+     * A slow drag only has to get a third of the way. */
+    func releaseWeek(velocity: CGFloat) {
+        // In points, so a taller week doesn't take a harder flick.
+        let headed = weekPull * weekHeight + velocity * 0.15, enough = min(weekHeight, 300) * 0.35
+        let open = weekIsOpen ? headed > -enough : headed > enough
+        if open != weekIsOpen { Haptics.expand() }
+        withAnimation(Motion.unroll) { weekPull = 0; weekIsOpen = open }
+    }
+
+    /* The system has already zoomed the page back into its row: only the state follows. */
+    func closeBoard() {
+        guard screen == .board else { return }
+        screen = .home
+        closeWeek(haptic: false)
+    }
+
+    func pickDay(_ i: Int) {
+        guard i != dayIndex else { return }
+        Haptics.select()
+        withAnimation(.snappy(duration: 0.2)) { dayIndex = i }
+    }
+
+    func stepDay(_ by: Int) {
+        let count = places.place(pageID)?.forecast?.upcoming().count ?? 0
+        let next = min(dayIndex, count - 1) + by
+        guard (0..<count).contains(next) else { return }
+        pickDay(next)
+    }
+
+    func goTo(page index: Int) {
+        let pages = places.pages
+        guard pages.indices.contains(index), pages[index].id != pageID else { return }
+        Haptics.select()
+        withAnimation(Motion.screen) { pageID = pages[index].id }
     }
 
     /* One page left or right. */

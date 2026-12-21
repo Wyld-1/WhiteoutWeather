@@ -113,6 +113,11 @@ nonisolated struct Forecast: Codable, Sendable, Equatable {
         alerts.filter { $0.ends.map { $0 > now } ?? true }
     }
 
+    /* The ones still in effect on this day. A warning that ends Sunday says nothing about Tuesday. */
+    func alerts(on day: ForecastDay, at now: Date = .now) -> [NWSAlert] {
+        activeAlerts(at: now).filter { $0.ends.map { $0 > day.date } ?? true }
+    }
+
     /* The website's words, if they are recent enough to stand in when it doesn't answer. */
     func reusableWords(at now: Date = .now) -> [ForecastPeriod]? {
         guard isBackupWording == false, let wordsFetchedAt, now.timeIntervalSince(wordsFetchedAt) < 6 * 3600 else { return nil }
