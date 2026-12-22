@@ -12,7 +12,6 @@ import SwiftUI
 struct WhiteoutWeatherWidgetsBundle: WidgetBundle {
     var body: some Widget {
         WhiteoutWeatherWidgets()
-        //WhiteoutWeatherWidgetsControl()
         //WhiteoutWeatherWidgetsLiveActivity()
     }
 }
